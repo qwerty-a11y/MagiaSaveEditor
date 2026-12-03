@@ -1593,7 +1593,21 @@
       + '<span class="tag ok">Lv ' + esc(card.level) + ' / ' + esc(card.maxLevel || '?') + '</span>'
       + '<span class="tag">Magia ' + esc(card.magiaLevel) + '</span>'
       + '<span class="tag">Episode ' + esc(d.episode.level) + ' / 5</span>'
-      + '<span class="tag">命运宝石 ' + esc(d.chara.lbItemNum || 0) + '</span></div></div></section>';
+      + '<span class="tag">命运宝石 ' + esc(d.chara.lbItemNum || 0) + '</span></div>'
+      + charaDeleteHtml(d) + '</section>';
+  }
+
+  // 环彩羽（1001）是剧情起点，任何存档都必须保留，按钮禁用并说明原因。
+  var PROTECTED_CHARA_IDS = { 1001: 1 };
+
+  function charaDeleteHtml(d) {
+    if (PROTECTED_CHARA_IDS[Number(d.charaId)]) {
+      return '<div class="row"><button class="mini" disabled title="环彩羽是剧情起点角色，不允许删除">'
+        + '删除此少女</button><span class="small">环彩羽是剧情起点角色，不允许删除。</span></div>';
+    }
+    return '<div class="row"><button class="mini danger" data-chara-delete="' + esc(d.userCardId)
+      + '">删除此少女</button><span class="small">连同卡面、精神树、属性强化、衣装与队伍引用一起移除，'
+      + '总战力扣掉这张卡的白板；可用「撤销」回滚。</span></div>';
   }
 
   function charaPanelHtml(panel, d, card) {
@@ -1810,6 +1824,93 @@ if (panel === 'magia') {
     });
   }
 
+  // ---- 离线覆盖区面板（移植自 APK 版 1.7.4）
+  // 结晶/精神数值走独立覆盖字段 offlinePieceStats / offlineSpiritStats，不动原值，
+  // 避免触发服务端 growth.pieceState() 的 unverified_piece_stats 硬校验。
+  var FREE_STAT_FIELDS = [['hp', 'HP'], ['attack', '攻击'], ['defense', '防御']];
+
+  function offlineStatPanel(kind, d) {
+    var stats = d.offlineStats;
+    var forChara = kind === 'spirit';
+    if (!stats || !(forChara ? d.userCardId : d.id)) { return ''; }
+    var overrides = stats.override || {};
+    var hasOverride = Object.keys(overrides).length > 0;
+    var html = '<section class="panel freeStats" data-free-panel="' + kind + '"><h2>'
+      + (forChara ? '精神强化加成' : '这枚结晶的属性') + '</h2>'
+      + '<p class="small">'
+      + (forChara ? '仅用于此角色，不改精神树节点。' : '仅用于当前实例，不影响同名结晶。')
+      + '留空沿用原值，填 0 即按 0 生效。这条路径不改原值，不会触发服务端的结晶数值校验。</p>'
+      + '<div class="freeFields">';
+    FREE_STAT_FIELDS.forEach(function (pair) {
+      var key = pair[0], label = pair[1];
+      var set = Object.prototype.hasOwnProperty.call(overrides, key);
+      html += '<label><span>' + label + '</span>'
+        + '<span class="small">原值 ' + fmt(stats.original[key]) + '</span>'
+        + '<input data-free-field="' + key + '" type="text" inputmode="numeric" autocomplete="off"'
+        + ' aria-label="' + label + '自定义值" placeholder="沿用原值" value="'
+        + (set ? esc(String(overrides[key])) : '') + '"></label>';
+    });
+    html += '</div><div class="row freeActions">'
+      + '<button class="mini" data-free-apply>应用自定义值</button>'
+      + '<button class="mini" data-free-reset' + (hasOverride ? '' : ' disabled') + '>'
+      + (forChara ? '还原精神加成' : '还原这枚结晶') + '</button>'
+      + (forChara ? '<button class="mini" data-free-reset-all>还原白板和精神加成</button>' : '')
+      + '</div></section>';
+    return html;
+  }
+
+  function bindOfflineStats(kind, d) {
+    var host = $('main').querySelector('[data-free-panel="' + kind + '"]');
+    if (!host) { return; }
+    var forChara = kind === 'spirit';
+    var over = d.offlineStats.override || {};
+    function operation(suffix) {
+      var op = { op: kind + '.' + suffix };
+      if (forChara) { op.userCardId = d.userCardId; } else { op.id = d.id; }
+      return op;
+    }
+    var apply = host.querySelector('[data-free-apply]');
+    if (apply) {
+      apply.addEventListener('click', function () {
+        var values = {}, clear = [];
+        var inputs = host.querySelectorAll('[data-free-field]');
+        for (var i = 0; i < inputs.length; i += 1) {
+          var field = inputs[i].getAttribute('data-free-field');
+          var raw = inputs[i].value.trim();
+          var had = Object.prototype.hasOwnProperty.call(over, field);
+          if (!raw) { if (had) { clear.push(field); } continue; }
+          if (!/^[0-9]+$/.test(raw) || Number(raw) > 2147483647) {
+            fail(new Error('请输入 0 到 2147483647 的整数，或留空沿用原值；未应用改动'));
+            inputs[i].focus();
+            return;
+          }
+          var value = Number(raw);
+          if (!had || value !== over[field]) { values[field] = value; }
+        }
+        if (!clear.length && !Object.keys(values).length) {
+          toast('数值没有变化');
+          return;
+        }
+        var op = operation('statOverride');
+        op.values = values;
+        if (clear.length) { op.clearFields = clear; }
+        edit([op]);
+      });
+    }
+    var reset = host.querySelector('[data-free-reset]');
+    if (reset) {
+      reset.addEventListener('click', function () { edit([operation('resetOverrides')]); });
+    }
+    var both = host.querySelector('[data-free-reset-all]');
+    if (both) {
+      both.addEventListener('click', function () {
+        var op = operation('resetOverrides');
+        op.restoreBase = true;
+        edit([op]);
+      });
+    }
+  }
+
   function spiritPanelHtml(d) {
     var spirit = d.spirit || {};
     if (!spirit.treeAvailable) {
@@ -1838,7 +1939,8 @@ if (panel === 'magia') {
       + fmt(totals.addendAccelBonus) + ' / ' + fmt(totals.addendBlastBonus) + ' / '
       + fmt(totals.addendChargeBonus) + '</strong></div></div>'
       + '<div class="row"><button class="mini" data-spirit-clear>清空全部（保留起点）</button>'
-      + '<span class="small">开关直接生效：不扣素材、不扣魔法石，也不改持有数量。</span></div></section>';
+      + '<span class="small">开关直接生效：不扣素材、不扣魔法石，也不改持有数量。</span></div></section>'
+      + offlineStatPanel('spirit', { userCardId: d.userCardId, offlineStats: spirit.offlineStats });
   }
 
   // ------------------------------------------------------------ 属性强化
@@ -2074,7 +2176,11 @@ function renderCharaDetail() {
         + ' / ' + fmt(d.charaReadonly.addendChargeBonus || 0) + '</strong></div></div>'
         + '<p class="small">白板可直接改：游戏只校验非负整数，不比对等级推算值。'
         + '「一键还原」按当前等级与成长曲线重算。<code>(+N)</code> 是属性强化的加成，'
-        + '精神强化写入 <code>addend*</code>，都不影响白板。</p></section>';
+        + '精神强化写入 <code>addend*</code>，都不影响白板。</p>'
+        + '<div class="kvList forcesRow"><div class="kv"><span>总战力（userTotalForces）</span>'
+        + '<strong>' + fmt(d.totalForces || 0) + '</strong></div></div>'
+        + '<p class="small">总战力按增量维护：改白板时会自动同步同样的差值，'
+        + '战斗结算不会算出负增量（那会返回 409）。</p></section>';
     } else {
       html += charaPanelHtml(panel, d, card);
     }
@@ -2113,6 +2219,15 @@ function renderCharaDetail() {
         edit([{ op: 'card.restoreStats', userCardId: card.id }]);
       });
     }
+    var delBtn = $('main').querySelector('[data-chara-delete]');
+    if (delBtn) {
+      delBtn.addEventListener('click', function () {
+        var uid = delBtn.getAttribute('data-chara-delete');
+        edit([{ op: 'chara.delete', userCardId: uid }]);
+      });
+    }
+    bindOfflineStats('spirit', { userCardId: d.userCardId,
+      offlineStats: (d.spirit || {}).offlineStats });
     $('main').querySelectorAll('[data-panel]').forEach(function (tile) {
       tile.addEventListener('click', function () {
         S.charaPanel = tile.getAttribute('data-panel');
@@ -2505,8 +2620,10 @@ function renderCharaDetail() {
         html += '<p class="small">这枚结晶目前没有编成在任何队伍里。</p>';
       }
       html += '</section>';
+      html += offlineStatPanel('piece', d);
 
       $('main').innerHTML = html;
+      bindOfflineStats('piece', d);
       var back = $('main').querySelector('[data-piece-back]');
       back.addEventListener('click', function () {
         S.pieceSel = null;

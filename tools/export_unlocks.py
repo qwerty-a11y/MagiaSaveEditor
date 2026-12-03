@@ -33,7 +33,24 @@ def main(argv=None):
     catalog_path = argv[1] if len(argv) > 1 else DEFAULT_CATALOG
     out_dir = os.path.join(ROOT, "data")
     os.makedirs(out_dir, exist_ok=True)
-    root = CompactCatalog(open(catalog_path, "rb").read()).root_value()
+    def _apply_runtime_patches(root):
+        """把 build-runtime.js 在运行时补进主数据的条目合并进来（与游戏一致）。
+
+        目前只有第二部第12章第6话：原始 MCATBIN1 缺 section 103306 与 7 条 questBattle，
+        游戏侧由 offline/tools/build-runtime.js 在启动时补入 data/part2-ch12-ep6-original.json。
+        """
+        patch_path = os.path.join(ROOT, "data", "part2-ch12-ep6.json")
+        if not os.path.isfile(patch_path):
+            return root
+        patch = json.load(open(patch_path, encoding="utf-8"))
+        tables = root.setdefault("tables", {})
+        for kind in ("section", "questBattle"):
+            bucket = tables.setdefault(kind, {})
+            for key, row in (patch.get(kind) or {}).items():
+                bucket.setdefault(key, row)
+        return root
+
+    root = _apply_runtime_patches(CompactCatalog(open(catalog_path, "rb").read()).root_value())
     tables = root["tables"]
     battle = root.get("battle") or {}
     rules = battle.get("sectionRules") or {}
@@ -42,6 +59,7 @@ def main(argv=None):
     prerequisites = {}
     chapter_sections = {}
     required_sections = {}
+    section_to_chapter = {}
     for key, row in rules.items():
         section_id = as_int(row.get("sectionId") or key)
         if not section_id:
@@ -62,6 +80,8 @@ def main(argv=None):
                 bucket = required_sections.setdefault(str(entry["chapterId"]), set())
                 for sid in entry["chapterSections"]:
                     bucket.add(sid)
+                    # 官方归属反查表：sectionId -> chapterId（权威，优先于编号推导）
+                    section_to_chapter.setdefault(sid, entry["chapterId"])
         by_section[str(section_id)] = entry
         for target in entry["unlockSections"]:
             prerequisites.setdefault(str(target), set()).add(section_id)
@@ -89,14 +109,18 @@ def main(argv=None):
             "chapterId": None,
         }
 
-    # 章归属按 sectionId 编码规则：(101801 // 100) % 100 = 18 → 第 8 章
+    # 章归属：优先用官方 completedChapter.chapterId 查表（权威），
+    # 第二部（1021xx-1033xx）的 questType 是 None，只靠编号推导会漏；
+    # 没有官方归属时才退回 sectionId 编码规则兜底。
     for key, row in tables["section"].items():
         sid = as_int(row.get("sectionId") or key)
         if not sid:
             continue
-        # 只有主线（MAIN）且编号以 10 开头的才按 sectionId 归属章节；
-        # 511710 / 521710 这离类会被 (sid // 100) % 100 误判成第 7 章，这里直接排除。
-        if not str(sid).startswith("10") or row.get("questType") != "MAIN":
+        official = section_to_chapter.get(sid)
+        if official is not None:
+            chapter_sections.setdefault(str(official), set()).add(sid)
+            continue
+        if not str(sid).startswith("10"):
             continue
         chapter_id = (sid // 100) % 100
         chapter_sections.setdefault(str(chapter_id), set()).add(sid)

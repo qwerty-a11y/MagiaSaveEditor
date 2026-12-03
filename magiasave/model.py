@@ -705,6 +705,27 @@ class Editor:
             raise ValidationError("存档缺少 userTotalForces，无法结算总战力", code="path_missing")
         holder["totalForces"] = int(holder.get("totalForces") or 0) + int(delta)
 
+    @staticmethod
+    def _card_force_sum(card):
+        """一张卡的白板战力：attack + defense + hp（游戏里 totalForces 的增量基准）。"""
+        return sum(int((card or {}).get(key) or 0) for key in ("attack", "defense", "hp"))
+
+    def _sync_forces(self, profile, delta, extra=None):
+        """把白板变化量同步进 userTotalForces，保证增量恒为 0（避免结算负增量 409）。
+
+        settlement.js 用 oldForces 与覆盖后的新值相减再 add()，number() 要求结果非负；
+        手改白板而不动 totalForces 会让下一步结算算出负数。"""
+        if not delta:
+            return 0
+        holder = profile["state"].get("userTotalForces")
+        if not isinstance(holder, dict):
+            raise ValidationError("存档缺少 userTotalForces，无法同步总战力", code="path_missing")
+        current = int(holder.get("totalForces") or 0)
+        holder["totalForces"] = max(0, current + int(delta))
+        if extra is not None:
+            extra.add("state.userTotalForces.totalForces")
+        return holder["totalForces"] - current
+
     def _chara_field(self, chara_id, field):
         for row in self.rows("userCharaList"):
             if str(row.get("charaId")) == str(chara_id):
@@ -779,6 +800,9 @@ class Editor:
             })
         nodes.sort(key=lambda item: item.get("cellId") or 0)
         return {
+            "offlineStats": self._offline_stats(
+                next((r for r in self.rows("userCharaList")
+                      if str(r.get("charaId")) == str(chara_id)), {}), True),
             "groupId": group_id,
             "treeAvailable": bool(nodes),
             "cellCount": len(nodes),
@@ -1005,6 +1029,7 @@ class Editor:
                 "visualizable": chara_row.get("visualizable"),
                 "createdAt": chara_row.get("createdAt"),
             },
+            "totalForces": (self.state.get("userTotalForces") or {}).get("totalForces"),
             "charaReadonly": {
                 "addendAttack": chara_row.get("addendAttack"),
                 "addendDefense": chara_row.get("addendDefense"),
@@ -1800,6 +1825,8 @@ class Editor:
             detail = (self.pieces_detail_catalog().get("pieces") or {}).get(str(piece_id)) or {}
             limit_ids = detail.get("limitCharaIds") or []
             active, skills, skill_index = self.piece_skills(piece_id, row.get("lbCount") or 0)
+            # 数值走离线覆盖区：offlinePieceStats 优先，原值不动
+            piece_stats = self._offline_stats(row, False)
             rows.append({
                 "skillTexts": [str(skill.get("description") or "") for skill in skills
                                if skill.get("description")],
@@ -1816,9 +1843,10 @@ class Editor:
                 "maxLevel": cap,
                 "experience": row.get("experience"),
                 "lbCount": row.get("lbCount"),
-                "hp": row.get("hp"),
-                "attack": row.get("attack"),
-                "defense": row.get("defense"),
+                "hp": piece_stats["effective"]["hp"],
+                "attack": piece_stats["effective"]["attack"],
+                "defense": piece_stats["effective"]["defense"],
+                "offlineStats": piece_stats,
                 "protect": row.get("protect"),
                 "archive": row.get("archive"),
                 "icon": "/assets/pieces/%s.png" % piece_id,
@@ -1894,6 +1922,7 @@ class Editor:
                 cap = growth.piece_max_level(master.get("rank"), row.get("lbCount") or 0)
             except growth.GrowthError:
                 cap = None
+        piece_stats = self._offline_stats(row, False)
         return {
             "id": row.get("id"),
             "pieceId": row.get("pieceId"),
@@ -1916,9 +1945,10 @@ class Editor:
             "maxLevel": cap,
             "experience": row.get("experience"),
             "lbCount": row.get("lbCount"),
-            "hp": row.get("hp"),
-            "attack": row.get("attack"),
-            "defense": row.get("defense"),
+            "hp": piece_stats["effective"]["hp"],
+            "attack": piece_stats["effective"]["attack"],
+            "defense": piece_stats["effective"]["defense"],
+            "offlineStats": piece_stats,
             "protect": row.get("protect"),
             "archive": row.get("archive"),
             "icon": "/assets/pieces/%s.png" % row.get("pieceId"),
@@ -2863,6 +2893,13 @@ class Editor:
             # 只开下一章的第一话（入口），不整章解锁；后续话仍按剧情推进逐话开启
             self._ensure_section(profile, sections[0], False, stamp, can_play=True)
             self._ensure_chapter(profile, next_id, False)
+
+    def _op_chapter_unlock(self, profile, op, _force, extra):
+        """只解锁不判通关（chapter.unlock 入口）。"""
+        return self._op_chapter_unlock_only(profile, op, _force, extra)
+
+    def _op_chapter_unlockOnly(self, profile, op, _force, extra):
+        return self._op_chapter_unlock_only(profile, op, _force, extra)
 
     def _op_chapter_unlock_only(self, profile, op, _force, extra):
         """只解锁不判通关：把该章及前置小节设为 canPlay=true。"""
@@ -3835,7 +3872,11 @@ class Editor:
         if field in ("attack", "defense", "hp"):
             # 游戏内 battle.js 对 card.* 只做非负整数与非零校验，不比对等级推算值，
             # 所以这里允许直接写；要恢复成推算值用 card.restoreStats。
+            # userTotalForces 是增量维护的，白板变了必须同步，否则战斗结算会算出负增量，
+            # 抛 invalid_result_total_forces（409）。
+            old_sum = self._card_force_sum(card)
             card[field] = _int(op.get("value"), field, 1, 2 ** 53 - 1)
+            self._sync_forces(profile, self._card_force_sum(card) - old_sum, extra)
             extra.add("state.userCardList[id=%s].%s" % (card.get("id"), field))
             return
         if field not in ("level", "experience", "magiaLevel", "revision", "displayCardId", "enabled",
@@ -3876,6 +3917,94 @@ class Editor:
         for key in ("level", "experience", "attack", "defense", "hp"):
             extra.add("state.userCardList[id=%s].%s" % (card.get("id"), key))
 
+    # ---- 离线覆盖区（APK 版 1.7.4 的独立加算方案）
+    #
+    # 游戏服务端对 canPiece 白板有硬校验（unverified_piece_stats），直接改 piece.attack
+    # 之类会让战斗入口报错；APK 版的做法是**不改原值**，另存一份 offlinePieceStats /
+    # offlineSpiritStats 覆盖字典，只在编辑器的展示与排序里生效。同理精神强化。
+
+    _FREE_FIELDS = ("hp", "attack", "defense")
+    _SPIRIT_SOURCE = {"hp": "addendHp", "attack": "addendAttack", "defense": "addendDefense"}
+
+    @staticmethod
+    def _valid_free_value(value):
+        return type(value) is int and 0 <= value <= 2147483647
+
+    def _offline_stats(self, row, spirit):
+        """原始值 / 覆盖值 / 生效值三段。spirit=True 读 addend*，否则读 piece 自身三值。"""
+        original = {k: row.get(self._SPIRIT_SOURCE[k] if spirit else k) or 0 for k in self._FREE_FIELDS}
+        raw = row.get("offlineSpiritStats" if spirit else "offlinePieceStats")
+        override = ({k: raw[k] for k in self._FREE_FIELDS if k in raw and self._valid_free_value(raw[k])}
+                    if isinstance(raw, dict) else {})
+        return {"original": original, "override": override, "effective": {**original, **override}}
+
+    @staticmethod
+    def _offline_instance(profile, table, key, value):
+        if type(value) not in (int, str) or (type(value) is str and not value.strip()):
+            raise ValidationError("须指定存档中的实例 ID", code="invalid_instance_id")
+        rows = profile["state"].get(table) or []
+        matches = [(i, row) for i, row in enumerate(rows) if isinstance(row, dict)
+                   and type(row.get(key)) is type(value) and row[key] == value]
+        if len(matches) != 1:
+            raise ValidationError("实例不存在或不唯一",
+                                  code="path_missing" if not matches else "path_ambiguous")
+        return matches[0]
+
+    def _change_offline_stats(self, profile, op, extra, spirit, reset):
+        table, key, attr = (("userCharaList", "userCardId", "offlineSpiritStats") if spirit else
+                            ("userPieceList", "id", "offlinePieceStats"))
+        allowed = {"op", key} | ({"restoreBase"} if spirit and reset else set()) | (set() if reset else {"values", "clearFields"})
+        if set(op) - allowed:
+            raise ValidationError("覆盖请求含未知字段", code="invalid_argument")
+        i, row = self._offline_instance(profile, table, key, op.get(key))
+        path = "state.%s[%d].%s" % (table, i, attr)
+        if reset:
+            restore = op.get("restoreBase", False)
+            if type(restore) is not bool:
+                raise ValidationError("restoreBase 须为布尔值", code="invalid_value")
+            if restore:
+                self._offline_instance(profile, "userCardList", "id", op[key])
+                self._op_card_restoreStats(profile, {"userCardId": op[key]}, False, extra)
+            row.pop(attr, None)
+        else:
+            values, clears = op.get("values", {}), op.get("clearFields", [])
+            if (type(values) is not dict or type(clears) is not list or
+                (not values and not clears) or
+                not all(type(k) is str and k in self._FREE_FIELDS for k in clears) or
+                len(set(clears)) != len(clears) or
+                set(values) - set(self._FREE_FIELDS) or set(values).intersection(clears)):
+                raise ValidationError("设置和清除须填写不同的有效数值字段", code="invalid_argument")
+            if not all(self._valid_free_value(v) for v in values.values()):
+                raise ValidationError("数值须为 0 到 2147483647 的整数", code="invalid_value")
+            existing = row.get(attr, {})
+            if (type(existing) is not dict or set(existing) - set(self._FREE_FIELDS) or
+                not all(self._valid_free_value(v) for v in existing.values())):
+                raise ValidationError("已有覆盖格式异常；请先还原当前对象", code="invalid_stored_override")
+            merged = dict(existing)
+            for k in clears:
+                merged.pop(k, None)
+            merged.update(values)
+            if merged:
+                row[attr] = merged
+            else:
+                row.pop(attr, None)
+            extra.update(path + "." + k for k in list(values) + clears)
+        extra.add(path)
+
+    def _op_spirit_statOverride(self, profile, op, _force, extra):
+        """精神强化覆盖（不改 addend*）。"""
+        self._change_offline_stats(profile, op, extra, True, False)
+
+    def _op_spirit_resetOverrides(self, profile, op, _force, extra):
+        self._change_offline_stats(profile, op, extra, True, True)
+
+    def _op_piece_statOverride(self, profile, op, _force, extra):
+        """记忆结晶覆盖（不改 piece.attack/defense/hp）。"""
+        self._change_offline_stats(profile, op, extra, False, False)
+
+    def _op_piece_resetOverrides(self, profile, op, _force, extra):
+        self._change_offline_stats(profile, op, extra, False, True)
+
     def _op_card_restoreStats(self, profile, op, _force, extra):
         """一键还原白板：按当前等级与成长曲线重算 attack/defense/hp。"""
         card = self._find_card(profile, op)
@@ -3886,6 +4015,7 @@ class Editor:
         if not computed:
             raise ValidationError("无法按等级推算数值（等级或成长类型异常）", code="stat_restore_failed")
         index = profile["state"]["userCardList"].index(card)
+        old_sum = self._card_force_sum(card)
         changed = []
         for key in ("attack", "defense", "hp"):
             value = computed.get(key)
@@ -3895,6 +4025,8 @@ class Editor:
                 card[key] = value
                 changed.append(key)
                 extra.add("state.userCardList[%d].%s" % (index, key))
+        # 白板回落，总战力同步扣回同样的差值（保持增量不变式为 0）
+        self._sync_forces(profile, self._card_force_sum(card) - old_sum, extra)
         return {"restored": bool(changed), "fields": changed, "stats": computed}
 
     def _op_card_set_all_levels(self, profile, op, _force, extra):
@@ -4236,6 +4368,92 @@ class Editor:
         rows.append(row)
         extra.add("state.userPieceList")
         return row
+
+    # 环彩羽（charaId 1001）是剧情起点，任何存档都必须保留。
+    PROTECTED_CHARA_IDS = frozenset({1001})
+
+    def _op_chara_delete(self, profile, op, _force, extra):
+        """删除一名魔法少女及其卡、结晶编成、精神树、属性强化与队伍引用。
+
+        注意：这是破坏性操作，删掉的养成进度不可恢复（除撤销）。环彩羽不允许删除。
+        """
+        chara_row = None
+        if op.get("charaId") is not None:
+            for row in profile["state"].get("userCharaList") or []:
+                if str(row.get("charaId")) == str(op.get("charaId")):
+                    chara_row = row
+                    break
+        elif op.get("userCardId") is not None:
+            for row in profile["state"].get("userCharaList") or []:
+                if str(row.get("userCardId")) == str(op.get("userCardId")):
+                    chara_row = row
+                    break
+        if chara_row is None:
+            raise ValidationError("找不到该魔法少女", code="path_missing")
+
+        chara_id = chara_row.get("charaId")
+        card_uid = chara_row.get("userCardId")
+        if int(chara_id) in self.PROTECTED_CHARA_IDS:
+            raise ValidationError("环彩羽是剧情起点角色，不允许删除", code="chara_protected")
+
+        state = profile["state"]
+
+        # 1) 队伍与支援编成里的引用（含装备的结晶槽）
+        for deck in state.get("userDeckList") or []:
+            changed = False
+            for index in range(1, 11):
+                if str(deck.get("userCardId%d" % index)) != str(card_uid):
+                    continue
+                deck.pop("userCardId%d" % index, None)
+                for piece_slot in range(1, 6):
+                    deck.pop("userPieceId%02d%d" % (index, piece_slot), None)
+                changed = True
+            if changed:
+                self._sync_quest_deck_leader(profile, deck, extra)
+                extra.add("state.userDeckList[deckType=%s]" % deck.get("deckType"))
+
+        # 2) 精神树节点、属性强化格
+        for table in ("userCharaEnhancementCellList", "userCharaAtbEnhancementCellList"):
+            rows = state.get(table) or []
+            kept = [row for row in rows if str(row.get("charaId")) != str(chara_id)]
+            if len(kept) != len(rows):
+                state[table] = kept
+                extra.add("state.%s" % table)
+
+        # 3) 魔女化身
+        rows = state.get("userDoppelList") or []
+        kept = [row for row in rows if str(row.get("charaId")) != str(chara_id)]
+        if len(kept) != len(rows):
+            state["userDoppelList"] = kept
+            extra.add("state.userDoppelList")
+
+        # 4) 衣装
+        rows = state.get("userLive2dList") or []
+        kept = [row for row in rows if str(row.get("charaId")) != str(chara_id)]
+        if len(kept) != len(rows):
+            state["userLive2dList"] = kept
+            extra.add("state.userLive2dList")
+
+        # 5) 先摘掉角色行，再摘卡（顺序保证中间态也能通过校验）
+        state["userCharaList"] = [row for row in (state.get("userCharaList") or [])
+                                  if row is not chara_row]
+        extra.add("state.userCharaList")
+
+        cards = state.get("userCardList") or []
+        state["userCardList"] = [row for row in cards if str(row.get("id")) != str(card_uid)]
+        extra.add("state.userCardList")
+
+        # 6) 总战力扣掉这张卡的白板（增量维护，不能重算）
+        self._sync_forces(profile, -self._card_force_sum_by_uid(card_uid, cards), extra)
+
+        return {"charaId": chara_id, "userCardId": card_uid}
+
+    @staticmethod
+    def _card_force_sum_by_uid(uid, cards):
+        for row in cards or []:
+            if str(row.get("id")) == str(uid):
+                return Editor._card_force_sum(row)
+        return 0
 
     def _op_piece_delete(self, profile, op, _force, extra):
         rows = profile["state"].get("userPieceList") or []

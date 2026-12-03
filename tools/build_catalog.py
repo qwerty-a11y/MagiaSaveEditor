@@ -54,6 +54,15 @@ def build(libs_dir, full_catalog_path=None):
     pieces = load_json(os.path.join(libs_dir, "pieceList.json"), []) or []
     gifts = load_json(os.path.join(libs_dir, "giftList.json"), []) or []
     sections = load_json(os.path.join(libs_dir, "sectionList.json"), []) or []
+    # 游戏侧 build-runtime.js 会把第二部第12章第6话补进主数据（原始 MCATBIN1 缺），
+    # 这里同步补上，否则章节 33 只有 5 话。
+    _ep6 = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "part2-ch12-ep6.json")
+    if os.path.isfile(_ep6):
+        _patch = load_json(_ep6, {})
+        _known = {str(r.get("sectionId")) for r in sections if isinstance(r, dict)}
+        for _key, _row in ((_patch.get("section") or {})).items():
+            if _key not in _known:
+                sections.append(_row)
     chapters = load_json(os.path.join(libs_dir, "chapterList.json"), []) or []
     events = load_json(os.path.join(libs_dir, "eventList.json"), []) or []
     doppels = load_json(os.path.join(libs_dir, "doppelList.json"), []) or []
