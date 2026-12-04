@@ -5396,7 +5396,7 @@ class Editor:
             if board.set_quest(int(qid), cleared=cleared):
                 touched += 1
         if not touched:
-            raise ValidationError("没有战斗行", code="path_missing")
+            return {"quests": 0, "already": True}
         extra.add("state.userQuestBattleList")
         return {"quests": touched}
     def _op_section_set(self, profile, op, _force, extra):
@@ -5577,7 +5577,8 @@ class Editor:
             if board.set_section(int(sid), cleared=cleared, can_play=can_play):
                 touched += 1
         if not touched:
-            raise ValidationError("没有小节行", code="path_missing")
+            # 全部小节已经是目标状态：这是幂等成功，不是错误
+            return {"sections": 0, "already": True}
         extra.add("state.userSectionList")
         return {"sections": touched}
     def _op_chapter_bulk(self, profile, op, _force, extra):
