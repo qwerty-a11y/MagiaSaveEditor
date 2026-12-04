@@ -2510,6 +2510,10 @@ class Editor:
         chapter = (data.get("chapters") or {}).get(str(rules.get("chapterId"))) or {}
         return chapter.get("chapterType") == "BRANCH"
 
+    # 剧情段的第一话：不允许锁定（见 _op_story_lock）。
+    # 101101 是第一部的起点；其余各组的第一节由 _story_group_roots 按最小 sectionId 推出。
+    ROOT_SECTIONS = (101101,)
+
     def _story_group_roots(self, data):
         """每一套剧情的第一话不能锁定：第一部主线 / 第一部支线 / 第二部主线 /
         第二部支线 各算一套；partNo=3 的每套外传各自算一套。"""
