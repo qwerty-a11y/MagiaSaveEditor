@@ -313,6 +313,39 @@ def main():
           str([(cid, states.get(cid)) for cid in chain]))
     check("补前置链后仍一致", not inconsistent(editor10), str(inconsistent(editor10)[:3]))
 
+    # ---- 支线链条：数据里没有 unlockChapters 的章也要连起来
+    editor11 = open_editor("chapters-subchain")
+    graph11 = editor11.chapter_graph
+    chain_ok = []
+    for cid in range(54, 61):
+        if str(cid) not in graph11.chapters:
+            continue
+        parents = graph11.parents_of(cid)
+        expected = cid - 1
+        chain_ok.append((cid, parents, expected in parents))
+    check("支线 54..60 的前置链完整",
+          all(ok for _, _, ok in chain_ok), str(chain_ok))
+
+    # 通关支线第 4 章 → 后续章入口打开、回退递归
+    target_sub = 54
+    if str(target_sub) in graph11.chapters:
+        editor11.apply([{"op": "chapter.clear", "chapterId": target_sub,
+                         "cleared": True}])
+        rows = {int(r["sectionId"]): r for r in editor11.state["userSectionList"]}
+        nxt_ids = sorted(int(x) for x in graph11.chapters[str(target_sub + 1)]["sections"])
+        check("通关支线第4章后第5章入口打开",
+              (rows.get(nxt_ids[0]) or {}).get("canPlay") is True,
+              "section %d" % nxt_ids[0])
+        result = editor11.apply([{"op": "chapter.clear", "chapterId": target_sub,
+                                  "cleared": False}])
+        check("回退支线第4章会递归处理后续章",
+              result.get("followers", 0) >= 5, str(result.get("followers")))
+        after = {int(r["sectionId"]): r for r in editor11.state["userSectionList"]}
+        later = sorted(int(x) for x in graph11.chapters["60"]["sections"])
+        check("递归回退把第10章也退了",
+              all((after.get(s) or {}).get("cleared") is not True for s in later),
+              str([(s, (after.get(s) or {}).get("cleared")) for s in later]))
+
     print()
     print("章节状态推导 / 解锁规则 全部通过")
     return 0

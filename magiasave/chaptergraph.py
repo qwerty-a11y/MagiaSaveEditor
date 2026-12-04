@@ -20,6 +20,7 @@ class ChapterGraph:
         self._descendants = {}
         self._ancestors = {}
         self._order = {}
+        self._sequence = None
 
     # ---- 静态关系
     def sections_of(self, chapter_id):
@@ -32,14 +33,54 @@ class ChapterGraph:
         return [int(x) for x in entry.get("requiredQuestIds") or []]
 
     def parents_of(self, chapter_id):
-        return [int(x) for x in self.prerequisites.get(str(chapter_id)) or []]
+        """前置章：优先用数据里的显式关系；没有时按「同部同类型的上一章」兜底。
+
+        兜底这层是必要的：支线第 4 章以后在 unlocks.json 里没有 unlockChapters
+        记录，不补就整章通关推不出下一章、整章回退也递归不到后续章。
+        只在章号唯一且相邻时才接，避免把「同 partNo 里重新计数的另一支」
+        错接到主线后面。
+        """
+        explicit = [int(x) for x in self.prerequisites.get(str(chapter_id)) or []]
+        if explicit:
+            return explicit
+        return self._sequence_parent(chapter_id)
+
+    def _sequence_key(self):
+        """(partNo, questType, chapterNo) → 章 id，只保留章号唯一的组合。"""
+        if self._sequence is not None:
+            return self._sequence
+        buckets = {}
+        for key, meta in self.chapters.items():
+            part = meta.get("partNo")
+            number = meta.get("chapterNo")
+            kind = meta.get("questType")
+            if part is None or not number:
+                continue
+            buckets.setdefault((part, kind, int(number)), []).append(int(key))
+        self._sequence = {k: v[0] for k, v in buckets.items() if len(v) == 1}
+        return self._sequence
+
+    def _sequence_parent(self, chapter_id):
+        meta = self.chapters.get(str(chapter_id)) or {}
+        part = meta.get("partNo")
+        number = meta.get("chapterNo")
+        kind = meta.get("questType")
+        if part is None or not number:
+            return []
+        table = self._sequence_key()
+        previous = table.get((part, kind, int(number) - 1))
+        if previous is None or previous == int(chapter_id):
+            return []
+        return [previous]
 
     def followers_of(self, chapter_id):
+        """直接后继章。用 parents_of 反查，这样显式关系与序列兜底都能被反向索引。"""
         if self._followers is None:
             table = {}
-            for key, deps in self.prerequisites.items():
-                for dep in deps or []:
-                    table.setdefault(int(dep), set()).add(int(key))
+            for key in self.chapters:
+                child = int(key)
+                for parent in self.parents_of(child):
+                    table.setdefault(int(parent), set()).add(child)
             self._followers = {k: sorted(v) for k, v in table.items()}
         return list(self._followers.get(int(chapter_id), []))
 
