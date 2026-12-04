@@ -914,12 +914,11 @@ class Editor:
         catalog = self.spirit_catalog()
         cells = catalog.get("cells") or {}
         chara_id = str(chara_row.get("charaId"))
+        board = self.board("chara", profile)
         totals = {field: 0 for field in self.SPIRIT_FIELDS.values()}
         skill_defs, skill_ids = [], []
         force = 0
-        for row in profile["state"].get("userCharaEnhancementCellList") or []:
-            if str(row.get("charaId")) != chara_id:
-                continue
+        for row in board.cells("spirit", chara_id):
             cell = cells.get(str(row.get("charaEnhancementCellId"))) or {}
             kind = cell.get("type")
             value = cell.get("value") if isinstance(cell.get("value"), int) else 0
@@ -977,9 +976,9 @@ class Editor:
         catalog = self.spirit_catalog()
         cells = catalog.get("cells") or {}
         group_id = (catalog.get("charaGroup") or {}).get(str(chara_id))
-        rows = profile["state"].setdefault("userCharaEnhancementCellList", [])
-        opened = {str(row.get("charaEnhancementCellId")) for row in rows
-                  if str(row.get("charaId")) == str(chara_id)}
+        board = self.board("chara", profile)
+        rows = board.cells("spirit", chara_id)
+        opened = {str(row.get("charaEnhancementCellId")) for row in rows}
         wanted = op.get("cellIds")
         if not wanted and op.get("cellId") is not None:
             wanted = [op.get("cellId")]
@@ -1005,7 +1004,7 @@ class Editor:
             return
         stamp = self.stamp()
         for cell in ordered:
-            rows.append({
+            board.add_cell("spirit", {
                 "userId": profile["state"]["gameUser"]["userId"],
                 "charaId": chara_id,
                 "charaEnhancementCellId": cell.get("cellId"),
@@ -1022,8 +1021,8 @@ class Editor:
         chara_id = chara_row.get("charaId")
         catalog = self.spirit_catalog()
         cells = catalog.get("cells") or {}
-        rows = profile["state"].get("userCharaEnhancementCellList") or []
-        owned = [row for row in rows if str(row.get("charaId")) == str(chara_id)]
+        board = self.board("chara", profile)
+        owned = board.cells("spirit", chara_id)
         if op.get("all"):
             targets = [row for row in owned
                        if (cells.get(str(row.get("charaEnhancementCellId"))) or {}).get("type") != "START"]
@@ -1041,7 +1040,8 @@ class Editor:
             if str(cell.get("need")) in target_ids:
                 raise ValidationError("节点 %s 依赖它，需先关闭后者" % cell_id, code="spirit_has_dependents")
         for row in targets:
-            rows.remove(row)
+            board.drop_cell("spirit", chara_id, "charaEnhancementCellId",
+                            row.get("charaEnhancementCellId"))
         extra.add("state.userCharaEnhancementCellList")
         self._spirit_apply(profile, chara_row, extra)
 
@@ -1334,9 +1334,9 @@ class Editor:
     def _op_attribute_open(self, profile, op, _force, extra):
         catalog, chara_row, card, attribute = self._attribute_context(profile, op.get("charaId"))
         cells = catalog.get("cells") or {}
-        rows = profile["state"].setdefault("userCharaAtbEnhancementCellList", [])
-        owned = {str(row.get("atbEnhancementCellId")) for row in rows
-                 if str(row.get("charaId")) == str(chara_row.get("charaId"))}
+        board = self.board("chara", profile)
+        rows = board.cells("attribute", chara_row.get("charaId"))
+        owned = {str(row.get("atbEnhancementCellId")) for row in rows}
         revision = int(card.get("revision") or 0)
         wanted = op.get("cellIds")
         if not wanted and op.get("cellId") is not None:
@@ -1374,7 +1374,7 @@ class Editor:
         stamp = self.stamp()
         delta = {}
         for cell in targets:
-            rows.append({
+            board.add_cell("attribute", {
                 "userId": profile["state"]["gameUser"]["userId"],
                 "charaId": chara_row.get("charaId"),
                 "atbEnhancementCellId": cell.get("cellId"),
@@ -1393,16 +1393,17 @@ class Editor:
 
     def _op_attribute_close(self, profile, op, _force, extra):
         catalog, chara_row, _card, attribute = self._attribute_context(profile, op.get("charaId"))
-        rows = profile["state"].get("userCharaAtbEnhancementCellList") or []
+        board = self.board("chara", profile)
+        rows = board.cells("attribute", chara_row.get("charaId"))
         chara_id = str(chara_row.get("charaId"))
         if op.get("all"):
-            targets = [row for row in rows if str(row.get("charaId")) == chara_id]
+            targets = list(rows)
         else:
             cid = op.get("cellId")
             if cid is None:
                 raise ValidationError("需要 cellId 或 all=true", code="invalid_argument")
-            targets = [row for row in rows if str(row.get("charaId")) == chara_id
-                       and str(row.get("atbEnhancementCellId")) == str(cid)]
+            targets = [row for row in rows
+                       if str(row.get("atbEnhancementCellId")) == str(cid)]
             if not targets:
                 raise ValidationError("该属性强化未开启", code="path_missing")
         member_count = sum(1 for row in profile["state"].get("userCharaList") or []
@@ -1417,7 +1418,8 @@ class Editor:
                     candidate["point"] = max(0, int(candidate.get("point") or 0) - value)
                     break
             forces -= value * member_count
-            rows.remove(row)
+            board.drop_cell("attribute", chara_id, "atbEnhancementCellId",
+                            row.get("atbEnhancementCellId"))
         extra.add("state.userCharaAtbEnhancementCellList")
         extra.add("state.userStatusList")
         self._add_forces(profile, forces)
@@ -1656,15 +1658,8 @@ class Editor:
         formation_id = _int(op.get("formationSheetId"), "formationSheetId", 1)
         if not self.formation_meta(formation_id):
             raise ValidationError("没有阵型 %s" % formation_id, code="path_missing")
-        rows = profile["state"].setdefault("userFormationSheetList", [])
-        for row in rows:
-            if str(row.get("formationSheetId")) == str(formation_id):
-                raise ValidationError("这个阵型已经获取了", code="already_present")
-        rows.append({
-            "userId": profile["state"]["gameUser"]["userId"],
-            "formationSheetId": formation_id,
-            "createdAt": self.stamp(),
-        })
+        if not self.board("deck", profile).add_formation(formation_id, self.stamp()):
+            raise ValidationError("这个阵型已经获取了", code="already_present")
         extra.add("state.userFormationSheetList")
 
     def _op_formation_remove(self, profile, op, _force, extra):
@@ -3991,13 +3986,15 @@ class Editor:
         doppel_id = meta.get("doppelId")
         if not doppel_id:
             raise ValidationError("角色 %s 没有魔女化身" % chara_row.get("charaId"), code="path_missing")
-        rows = profile["state"].setdefault("userDoppelList", [])
-        hits = [row for row in rows if str(row.get("doppelId")) == str(doppel_id)]
+        board = self.board("chara", profile)
+        hits = [row for row in board.cells("doppel", chara_row.get("charaId"))
+                if str(row.get("doppelId")) == str(doppel_id)]
         if unlocked:
             if hits:
                 raise ValidationError("这个魔女化身已经解锁了", code="already_present")
-            rows.append({
+            board.add_cell("doppel", {
                 "userId": profile["state"]["gameUser"]["userId"],
+                "charaId": chara_row.get("charaId"),
                 "doppelId": int(doppel_id),
                 "createdAt": self.stamp(),
             })
@@ -4005,8 +4002,7 @@ class Editor:
         else:
             if not hits:
                 raise ValidationError("这个魔女化身还没解锁", code="path_missing")
-            for row in hits:
-                rows.remove(row)
+            board.drop_cell("doppel", chara_row.get("charaId"), "doppelId", doppel_id)
             extra.add("state.userDoppelList")
 
     def _op_costume_add(self, profile, op, _force, extra):
@@ -4020,12 +4016,11 @@ class Editor:
             raise ValidationError(
                 "衣装 %s 不在游戏主数据里（客户端读取会失败），不能添加" % live2d_id,
                 code="costume_unknown_live2d")
-        rows = profile["state"].setdefault("userLive2dList", [])
-        for row in rows:
-            if (str(row.get("charaId")) == str(chara_row.get("charaId"))
-                    and str(row.get("live2dId")) == live2d_id):
+        board = self.board("chara", profile)
+        for row in board.cells("costume", chara_row.get("charaId")):
+            if str(row.get("live2dId")) == live2d_id:
                 raise ValidationError("这件衣装已经拥有了", code="already_present")
-        rows.append({
+        board.add_cell("costume", {
             "userId": profile["state"]["gameUser"]["userId"],
             "charaId": chara_row.get("charaId"),
             "live2dId": live2d_id,
@@ -5146,15 +5141,8 @@ class Editor:
         formation_id = _int(op.get("formationSheetId"), "formationSheetId", 1)
         if not self.formation_meta(formation_id):
             raise ValidationError("没有阵型 %s" % formation_id, code="path_missing")
-        rows = profile["state"].setdefault("userFormationSheetList", [])
-        for row in rows:
-            if str(row.get("formationSheetId")) == str(formation_id):
-                raise ValidationError("这个阵型已经获取了", code="already_present")
-        rows.append({
-            "userId": profile["state"]["gameUser"]["userId"],
-            "formationSheetId": formation_id,
-            "createdAt": self.stamp(),
-        })
+        if not self.board("deck", profile).add_formation(formation_id, self.stamp()):
+            raise ValidationError("这个阵型已经获取了", code="already_present")
         extra.add("state.userFormationSheetList")
 
     def _op_formation_remove(self, profile, op, _force, extra):

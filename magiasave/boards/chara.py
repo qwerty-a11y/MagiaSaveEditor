@@ -50,6 +50,37 @@ class CharaBoard:
         row[field] = value
         return True
 
+    def cells(self, kind, chara_id):
+        """某一类附属（spirit / attribute / costume / doppel）的行。"""
+        table = self.TABLES[kind]
+        target = str(chara_id)
+        return [r for r in self.store.rows(table) if str(r.get("charaId")) == target]
+
+    def add_cell(self, kind, row):
+        """往附属表加一行。"""
+        table = self.TABLES[kind]
+        self.store.state.setdefault(table, []).append(row)
+        return row
+
+    def drop_cells(self, kind, chara_id):
+        """删掉某角色的全部该类附属，返回删除条数。"""
+        table = self.TABLES[kind]
+        target = str(chara_id)
+        return self.store.remove_where(table, lambda r: str(r.get("charaId")) == target)
+
+    def drop_cell(self, kind, chara_id, key_field, key_value):
+        """删掉某角色的一条特定附属（例如某个精神树节点）。"""
+        table = self.TABLES[kind]
+        target = str(chara_id)
+        rows = self.store.state.get(table) or []
+        keep = [r for r in rows
+                if not (str(r.get("charaId")) == target
+                        and str(r.get(key_field)) == str(key_value))]
+        removed = len(rows) - len(keep)
+        if removed:
+            self.store.state[table] = keep
+        return removed
+
     def remove(self, chara_id, protected=()):
         """删除角色及其直接附属。
 

@@ -41,6 +41,31 @@ class DeckBoard:
                     cleared += 1
         return cleared
 
+    # ---- 阵型
+    def formations(self):
+        return self.store.rows(self.TABLES["formation"])
+
+    def has_formation(self, formation_id):
+        return self.store.find(self.TABLES["formation"], "formationSheetId",
+                               formation_id) is not None
+
+    def add_formation(self, formation_id, stamp=None):
+        """获取一个阵型。已拥有时返回 False。"""
+        if self.has_formation(formation_id):
+            return False
+        user = self.store.state.get("gameUser") or {}
+        row = {"formationSheetId": int(formation_id)}
+        if user.get("userId"):
+            row["userId"] = user["userId"]
+        if stamp or self.stamp:
+            row["createdAt"] = stamp or self.stamp
+        self.store.state.setdefault(self.TABLES["formation"], []).append(row)
+        return True
+
+    def remove_formation(self, formation_id):
+        return self.store.remove(self.TABLES["formation"], "formationSheetId",
+                                 formation_id)
+
     def clear_slot(self, deck_type, position_field):
         deck = self.deck(deck_type)
         if deck is None or deck.get(position_field) is None:
