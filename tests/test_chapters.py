@@ -346,6 +346,52 @@ def main():
               all((after.get(s) or {}).get("cleared") is not True for s in later),
               str([(s, (after.get(s) or {}).get("cleared")) for s in later]))
 
+    # ---- 依赖表本身要自洽（写死的表必须覆盖所有章节且无环）
+    from magiasave import chapterdeps
+
+    editor12 = open_editor("chapters-deptable")
+    all_chapters = {int(k) for k in editor12.unlocks_catalog()["chapters"]}
+    covered = set(chapterdeps.PARENTS) | set(chapterdeps.PARENTS.values())
+    missing = sorted(all_chapters - covered)
+    check("依赖表覆盖所有章节（或明确独立）",
+          set(missing) <= {42}, "未覆盖: %s" % missing)
+
+    bad_parents = [(child, parent) for child, parent in chapterdeps.PARENTS.items()
+                   if parent not in all_chapters or child not in all_chapters]
+    check("依赖表里没有不存在的章节号", not bad_parents, str(bad_parents))
+
+    # 无环
+    cyclic = []
+    for child in chapterdeps.PARENTS:
+        seen = {child}
+        cursor = child
+        for _ in range(60):
+            parent = chapterdeps.PARENTS.get(cursor)
+            if parent is None:
+                break
+            if parent in seen:
+                cyclic.append(child)
+                break
+            seen.add(parent)
+            cursor = parent
+    check("依赖表无环", not cyclic, str(cyclic))
+
+    # 每条链都能追到根
+    no_root = []
+    for chapter_id in chapterdeps.PARENTS:
+        if not chapterdeps.ancestors_of(chapter_id) and chapter_id not in chapterdeps.PARENTS:
+            no_root.append(chapter_id)
+    check("每个有前置的章都能追到根",
+          all(chapterdeps.ancestors_of(c) for c in chapterdeps.PARENTS), str(no_root))
+
+    # 支线链条正确（这是当初出问题的地方）
+    check("支线 54..60 链完整",
+          all(chapterdeps.parents_of(c) == [c - 1] for c in range(54, 61)),
+          str([(c, chapterdeps.parents_of(c)) for c in range(54, 61)]))
+    check("Scene0(42) 独立无依赖",
+          chapterdeps.parents_of(42) == [] and not chapterdeps.children_of(42),
+          "%s / %s" % (chapterdeps.parents_of(42), chapterdeps.children_of(42)))
+
     print()
     print("章节状态推导 / 解锁规则 全部通过")
     return 0
