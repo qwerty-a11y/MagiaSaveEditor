@@ -1,0 +1,108 @@
+"""魔法少女板块。
+
+只负责「角色本身」与它的直接附属（角色行、卡片、强化格、精神树、属性强化格、
+衣装、魔女化身）。凡是别人家的数据（队伍引用、总战力汇总）都不由这里处理——
+需要清理时调用对应板块的公开方法，自己的职责到此为止。
+
+这样删除一个角色时，本模块不出现任何队伍表的字段名。
+"""
+
+
+class CharaBoard:
+    """角色板块。构造时拿到低级存储与「其他板块」的引用。"""
+
+    TABLES = {
+        "chara": "userCharaList",
+        "card": "userCardList",
+        "spirit": "userCharaEnhancementCellList",
+        "attribute": "userCharaAtbEnhancementCellList",
+        "costume": "userLive2dList",
+        "doppel": "userDoppelList",
+    }
+
+    def __init__(self, store, peers=None):
+        self.store = store
+        self.peers = peers or {}
+
+    # ---- 读
+    def row(self, chara_id):
+        return self.store.find(self.TABLES["chara"], "charaId", chara_id)
+
+    def all_rows(self):
+        return self.store.rows(self.TABLES["chara"])
+
+    def card_of(self, chara_row):
+        if not chara_row:
+            return None
+        return self.store.find(self.TABLES["card"], "id", chara_row.get("userCardId"))
+
+    def exists(self, chara_id):
+        return self.row(chara_id) is not None
+
+    # ---- 写
+    def set_field(self, chara_id, field, value):
+        row = self.row(chara_id)
+        if row is None:
+            return False
+        if row.get(field) == value:
+            return False
+        row[field] = value
+        return True
+
+    def remove(self, chara_id, protected=()):
+        """删除角色及其直接附属。
+
+        返回 `{"removed": [...], "peers": {...}}`：`removed` 是本模块清掉的表，
+        `peers` 是交给别的板块处理的事项（本模块不关心它们怎么实现）。
+        """
+        if str(chara_id) in {str(x) for x in protected}:
+            raise PermissionError("chara_protected")
+        row = self.row(chara_id)
+        if row is None:
+            return {"removed": [], "peers": {}}
+
+        card_ids = []
+        user_card_id = row.get("userCardId")
+        if user_card_id is not None:
+            card_ids.append(user_card_id)
+
+        removed = []
+        # 本板块直接附属：按 charaId / userCardId 清
+        for key in ("spirit", "attribute"):
+            n = self.store.remove_where(
+                self.TABLES[key],
+                lambda r, cid=str(chara_id): str(r.get("charaId")) == cid)
+            if n:
+                removed.append(self.TABLES[key])
+        n = self.store.remove_where(
+            self.TABLES["costume"],
+            lambda r, cid=str(chara_id): str(r.get("charaId")) == cid)
+        if n:
+            removed.append(self.TABLES["costume"])
+        n = self.store.remove_where(
+            self.TABLES["doppel"],
+            lambda r, cid=str(chara_id): str(r.get("charaId")) == cid)
+        if n:
+            removed.append(self.TABLES["doppel"])
+
+        # 卡片归本板块管（一张角色卡属于这个角色）
+        for card_id in card_ids:
+            if self.store.remove(self.TABLES["card"], "id", card_id):
+                if self.TABLES["card"] not in removed:
+                    removed.append(self.TABLES["card"])
+
+        # 角色行最后删
+        if self.store.remove(self.TABLES["chara"], "charaId", chara_id):
+            removed.append(self.TABLES["chara"])
+
+        # 不属于本板块的事，交给别人
+        peers = {}
+        for name in ("deck", "forces"):
+            board = self.peers.get(name)
+            if board is None:
+                continue
+            if name == "deck":
+                peers[name] = board.drop_card_references(card_ids)
+            elif name == "forces":
+                peers[name] = board.recompute()
+        return {"removed": removed, "peers": peers, "cardIds": card_ids}

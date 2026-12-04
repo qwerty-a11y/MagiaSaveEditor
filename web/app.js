@@ -14,6 +14,7 @@
     { id: 'charas', label: '魔法少女' },
     { id: 'pieces', label: '记忆结晶' },
     { id: 'decks', label: '队伍' },
+    { id: 'events', label: '活动' },
     { id: 'chapters', label: '剧情关卡' },
     { id: 'challenges', label: '挑战' },
     { id: 'gifts', label: '养成素材（gift）' },
@@ -138,6 +139,8 @@
     } else if (S.tab === 'chapters' && S.chapterMap) {
       parts.push(encodeURIComponent(S.chapterMap));
       if (S.sectionSel) { parts.push(encodeURIComponent(S.sectionSel)); }
+    } else if (S.tab === 'events' && S.eventSel) {
+      parts.push(encodeURIComponent(S.eventSel));
     } else if (S.tab === 'items') {
       var nav = S.itemsNav || {};
       if (nav.itemMode === 'timeline') {
@@ -172,6 +175,7 @@
     S.deckSel = (tab === 'decks' && parts[1]) ? decodeURIComponent(parts[1]) : null;
     S.chapterMap = (tab === 'chapters' && parts[1]) ? decodeURIComponent(parts[1]) : null;
     S.sectionSel = (tab === 'chapters' && parts[2]) ? decodeURIComponent(parts[2]) : null;
+    S.eventSel = (tab === 'events' && parts[1]) ? decodeURIComponent(parts[1]) : null;
     if (tab === 'items') {
       var mode = parts[1] || '';
       if (mode === 'timeline') {
@@ -251,6 +255,7 @@
       case 'pieces': task = renderPieces(); break;
       case 'decks': task = renderDecks(); break;
       case 'quests': task = renderQuests(); break;
+      case 'events': task = renderEvents(); break;
       case 'chapters': task = renderChapters(); break;
       case 'challenges': task = renderChallenges(); break;
       case 'gifts': task = renderGifts(); break;
@@ -274,7 +279,12 @@
     return api('/api/edit', { ops: ops }).then(function (result) {
       S.busy = false;
       if (result.noop) { toast('数值没有变化'); return false; }
-      toast('已应用 ' + result.changed.length + ' 处改动（未落盘）', 'ok');
+      var extras = [];
+      if (result.rewardDone) { extras.push('首通奖励 ' + result.rewardDone + ' 条'); }
+      if (result.missions) { extras.push('任务条件 ' + result.missions + ' 条'); }
+      if (result.challengeRows) { extras.push('活动任务 ' + result.challengeRows + ' 条'); }
+      toast('已应用 ' + result.changed.length + ' 处改动'
+        + (extras.length ? '（含 ' + extras.join('、') + '）' : '') + '（未落盘）', 'ok');
       return refreshStatus().then(function () { render(); return true; });
     }).catch(function (error) {
       S.busy = false;
@@ -421,13 +431,31 @@
 
   // ------------------------------------------------------------ 资源与状态
 
+  function arenaRow(label, field, data) {
+    return '<div class="kv"><span>' + esc(label) + '</span><span class="statEdit">'
+      + '<input data-res-arena-field="' + field + '" type="number" min="0" value="'
+      + esc(data[field] === null || data[field] === undefined ? 0 : data[field]) + '">'
+      + '<button class="mini" data-res-arena-save="' + field + '">应用</button></span></div>';
+  }
+
   function renderResources() {
-    return paintCurrent(Promise.all([api('/api/overview?diff=0'), api('/api/view/status')]), function (results) {
+    return paintCurrent(Promise.all([api('/api/overview?diff=0'), api('/api/view/status'),
+      api('/api/view/arena').catch(function () { return {}; })]), function (results) {
       var data = results[0];
       var statusRows = results[1].rows;
       var currency = data.currency;
       var player = results[1].player || {};
-      var html = '<section class="panel"><h2>玩家</h2>'
+      var arena = results[2] || {};
+      var html = '<section class="panel"><h2>竞技场</h2><div class="kvList">'
+        + arenaRow('自由积分', 'freeRankArenaPoint', arena)
+        + '<div class="kv"><span>当前段位（只读）</span><strong>'
+        + esc(arena.currentFreeRankClassType || '—') + '</strong></div>'
+        + arenaRow('排名赛积分', 'rankingArenaPoint', arena)
+        + arenaRow('排名赛总场次', 'currentRankingTotalBattleCount', arena)
+        + arenaRow('镜界对战总场次', 'currentRankMatchTotalBattleCount', arena)
+        + '</div><p class="small">段位由积分推算，改了积分后进游戏会重新计算，'
+        + '所以这里不提供直接改段位。</p></section>'
+        + '<section class="panel"><h2>玩家</h2>'
         + textField({ op: 'player.set', field: 'loginName', valueKey: 'value', value: player.loginName }, '昵称（user.loginName）')
         + textField({ op: 'player.set', field: 'comment', valueKey: 'value', value: player.comment }, '简介（gameUser.comment）')
         + '<p class="small">玩家 ID 是 ' + esc(player.userId) + '（不可修改）。</p></section>';
@@ -1223,6 +1251,17 @@
           render();
         });
       }
+      $('main').querySelectorAll('[data-res-arena-save]').forEach(function (button) {
+        button.addEventListener('click', function () {
+          var field = button.getAttribute('data-res-arena-save');
+          var input = $('main').querySelector('[data-res-arena-field="' + field + '"]');
+          var value = readInteger(input, 0);
+          if (value === null) { return; }
+          var op = { op: 'arena.set' };
+          op[field] = value;
+          edit([op]);
+        });
+      });
       var sortSelect = $('main').querySelector('[data-sort]');
       if (sortSelect) {
         sortSelect.value = page.sort || 'id';
@@ -3910,11 +3949,11 @@ function renderCharaDetail() {
         + '<span class="spacer"></span><span class="small">小节 ' + esc(map.nodeCount) + '</span></h2>'
         + '<p class="small">节点位置与连线照搬游戏分支地图（LostRecordMap.js：格 66×48、节点 150×94）。'
         + '点节点进入这一节。</p>'
-        + '<p class="small policyNote">本章 ' + esc(map.nodeCount) + ' 节，标「必需」的是开出下一章的最小集。'
-        + '<b>整章通关</b> = 全部小节；<b>整章解锁</b> = 只补最小集。</p>'
-        + '<div class="row"><button class="mini" data-chapter-clear title="把本章所有小节（含不在最小集里的分支）都设为已通关">'
-        + (map.hasQuests ? '整章通关（全部）' : '剧情通关（全部）') + '</button>'
-        + '<button class="mini" data-chapter-unlock title="只补开出下一章所需的最小集">整章解锁（最小集）</button></div>'
+        + '<p class="small policyNote">本章 ' + esc(map.nodeCount) + ' 节。'
+        + '<b>整章通关</b>会把全部小节设为已通关，章节状态由小节自动推出；'
+        + '下一章的入口只有在<b>本章真的全部通关</b>后才会打开。</p>'
+        + '<div class="row"><button class="mini" data-chapter-clear title="把本章所有小节（含分支）都设为已通关">'
+        + (map.hasQuests ? '整章通关（全部）' : '剧情通关（全部）') + '</button></div>'
         + (map.hasQuests ? '' : '<p class="small">这一章没有战斗关卡，通关状态只写小节本身（纯剧情）。</p>')
         + (map.hasLayout
           ? '<div class="treeWrap">' + chapterTreeHtml(map) + '</div>'
@@ -3940,9 +3979,6 @@ function renderCharaDetail() {
       });
       $('main').querySelector('[data-chapter-clear]').addEventListener('click', function () {
         edit([{ op: 'chapter.clear', chapterId: map.chapterId, cleared: true }]);
-      });
-      $('main').querySelector('[data-chapter-unlock]').addEventListener('click', function () {
-        edit([{ op: 'chapter.unlock', chapterId: map.chapterId }]);
       });
       $('main').querySelectorAll('[data-tree-node]').forEach(function (node) {
         node.addEventListener('click', function () {
@@ -4051,6 +4087,460 @@ function renderSectionDetail() {
     });
   }
 
+  // ------------------------------------------------------------ 活动（剧情 / 战斗完成状态）
+
+  var EVENT_FAMILY_LABELS = {
+    'daily-tower': '每日塔', 'training': '养成活动', 'group-battle': '集团战',
+    'branch': '分支活动', 'tower': '活动塔', 'witch': '魔女战',
+    'arena': '竞技场', 'extermination': '歼灭战', 'museum': '战斗博物馆',
+    'scene0': 'scene0 任务', 'puella': 'Puella Historia',
+    'puella-pillar': '明日之柱', 'walpurgis': '瓦尔普吉斯', 'story-raid': '剧情 Raid',
+    'single-raid': '单人 Raid', 'other': '其他'
+  };
+
+  function eventFamilyLabel(key) {
+    return EVENT_FAMILY_LABELS[key] || key;
+  }
+
+  var MISSION_LABELS = { CLEARED: '达成', NON_CLEAR: '未达成', NONE: '无此条件' };
+
+  var ARENA_LABELS = {
+    freeRankArenaPoint: '自由排名积分',
+    rankingArenaPoint: '排名赛积分',
+    currentFreeRankClassType: '当前段位（只读）',
+    currentRankingTotalBattleCount: '排名赛累计场次',
+    currentRankMatchTotalBattleCount: '排名赛本期场次',
+    numberOfFreeRankConsecutiveWins: '当前连胜',
+    numberOfFreeRankTotalWins: '累计胜场',
+    remainBattleCountOfRanking: '排名赛剩余场次',
+    remainReloadCountOfRanking: '排名赛剩余次数',
+    eventArenaMissionPoint: '活动竞技场积分',
+    numberOfEventArenaMissionConsecutiveWins: '活动竞技场连胜'
+  };
+
+  function eventSectionRow(key, s) {
+    return '<tr class="' + (s.cleared ? 'doneRow' : '') + '">'
+      + '<td><div>' + esc(s.label) + '</div>'
+      + '<div class="small">' + esc(s.sectionId) + (s.note ? ' · ' + esc(s.note) : '') + '</div></td>'
+      + '<td>' + (s.cleared ? '<span class="tag ok">已通关</span>' : '<span class="tag">未通关</span>') + '</td>'
+      + '<td>' + (s.present
+        ? (s.canPlay ? '可挑战' : '未解锁')
+        : '<span class="small">存档无记录</span>') + '</td>'
+      + '<td><button class="mini" data-ev-sec="' + s.sectionId + '" data-ev-sec-key="' + esc(key) + '"'
+      + ' data-ev-sec-to="' + (s.cleared ? '0' : '1') + '">'
+      + (s.cleared ? '标记未通' : '标记通关') + '</button></td></tr>';
+  }
+
+  function eventQuestRow(key, q) {
+    var missions = q.missions || [];
+    var missionHtml = missions.map(function (m, index) {
+      if (!m) { return '<span class="small">—</span>'; }
+      var on = m.status === 'CLEARED';
+      return '<button class="mini' + (on ? ' on' : '') + '" data-ev-ms="' + q.questBattleId + '"'
+        + ' data-ev-ms-key="' + esc(key) + '" data-ev-ms-index="' + (index + 1) + '"'
+        + ' title="' + esc(m.text || '') + '">' + esc(MISSION_LABELS[m.status] || m.status) + '</button>';
+    }).join(' ');
+    var meta = [];
+    if (q.note) { meta.push(esc(q.note)); }
+    if (q.difficulty) { meta.push('难度 ' + q.difficulty); }
+    if (q.boss) { meta.push('Boss'); }
+    return '<tr class="' + (q.cleared ? 'doneRow' : '') + '">'
+      + '<td><div>' + esc(q.label) + '</div>'
+      + '<div class="small">' + esc(q.questBattleId) + (meta.length ? ' · ' + meta.join(' · ') : '') + '</div></td>'
+      + '<td>' + (q.cleared ? '<span class="tag ok">已通关</span>' : '<span class="tag">未通关</span>') + '</td>'
+      + '<td><input type="number" min="0" max="999999" value="' + esc(q.clearCount) + '"'
+      + ' data-ev-count="' + q.questBattleId + '" data-ev-count-key="' + esc(key) + '"></td>'
+      + '<td><button class="mini' + (q.rewardDone ? ' on' : '') + '" data-ev-reward="' + q.questBattleId + '"'
+      + ' data-ev-reward-key="' + esc(key) + '" data-ev-reward-to="' + (q.rewardDone ? '0' : '1') + '">'
+      + (q.rewardDone ? '已领' : '未领') + '</button></td>'
+      + '<td class="missions">' + missionHtml + '</td>'
+      + '<td>' + '    <button class="mini" data-ev-q="' + q.questBattleId + '" data-ev-q-key="' + esc(key) + '"'
+      + ' data-ev-q-to="' + (q.cleared ? '0' : '1') + '">' + (q.cleared ? '标记未通' : '标记通关') + '</button></td></tr>';
+  }
+
+  function eventGroupPanel(key, group, index) {
+    var secDone = group.sections.filter(function (x) { return x.cleared; }).length;
+    var qDone = group.quests.filter(function (x) { return x.cleared; }).length;
+    var html = '<details class="tree" data-key="evg|' + esc(key) + '|' + esc(group.label) + '"'
+      + ((S.open['evg|' + key + '|' + group.label] !== false) ? ' open' : '') + '>'
+      + '<summary><b>' + esc(group.label) + '</b>'
+      + (group.note ? ' <span class="small">' + esc(group.note) + '</span>' : '')
+      + '<span class="spacer"></span>'
+      + (group.sections.length ? '<span class="small">剧情 ' + secDone + '/' + group.sections.length + '</span>' : '')
+      + (group.quests.length ? '<span class="small">战斗 ' + qDone + '/' + group.quests.length + '</span>' : '')
+      + '<button class="mini" data-ev-group="' + esc(group.label) + '" data-ev-group-key="' + esc(key) + '"'
+      + ' data-ev-group-to="1">本组通关</button>'
+      + '<button class="mini" data-ev-group="' + esc(group.label) + '" data-ev-group-key="' + esc(key) + '"'
+      + ' data-ev-group-to="0">本组重置</button>'
+      + '</summary><div class="treeBody">';
+    if (group.sections.length) {
+      html += '<table class="miniTable"><thead><tr><th>剧情小节</th><th>状态</th>'
+        + '<th>可玩</th><th>操作</th></tr></thead><tbody>'
+        + group.sections.map(function (s) { return eventSectionRow(key, s); }).join('')
+        + '</tbody></table>';
+    }
+    if (group.quests.length) {
+      html += '<table class="miniTable"><thead><tr><th>战斗</th><th>状态</th><th>通关次数</th>'
+        + '<th>首通奖励</th><th>任务条件</th><th>操作</th></tr></thead><tbody>'
+        + group.quests.map(function (q) { return eventQuestRow(key, q); }).join('')
+        + '</tbody></table>';
+    }
+    if (!group.sections.length && !group.quests.length) {
+      html += '<p class="small">这一组没有独立的小节或战斗。</p>';
+    }
+    return html + '</div></details>';
+  }
+
+  function renderEventDetail() {
+    return paintCurrent(api('/api/view/event?key=' + encodeURIComponent(S.eventSel)), function (d) {
+      var label = d.name || (eventFamilyLabel(d.family) + ' ' + d.eventId);
+      var html = '<div class="crumbs"><button class="mini" data-event-back>活动一览</button>'
+        + '<span>›</span><span class="small">' + esc(label) + '</span></div>';
+      var secDone = d.sections.filter(function (x) { return x.cleared; }).length;
+      var qDone = d.quests.filter(function (x) { return x.cleared; }).length;
+      html += '<section class="panel"><h2>' + esc(label)
+        + ' <span class="tag">' + esc(eventFamilyLabel(d.family)) + '</span>'
+        + '<span class="spacer"></span><span class="small">' + esc(d.start || '')
+        + ' → ' + esc(d.end || '') + '</span></h2>'
+        + '<div class="kvList">'
+        + '<div class="kv"><span>剧情小节</span><strong>' + secDone + ' / ' + d.sections.length + '</strong></div>'
+        + '<div class="kv"><span>战斗关卡</span><strong>' + qDone + ' / ' + d.quests.length + '</strong></div>'
+        + '</div>'
+        + '<p class="small">一键通关会连带把首通奖励标记为「已领取」、三条约任务条件置为达成、'
+        + '活动任务补到目标次数并标记已领取——但它只写存档标记，不会把道具真正加到背包里。</p>'
+        + '<div class="row">'
+        + '<button class="mini" data-ev-op="event.clear" data-ev-scope="all">全部通关</button>'
+        + '<button class="mini" data-ev-op="event.clear" data-ev-scope="quests">只通战斗</button>'
+        + '<button class="mini" data-ev-op="event.reset" data-ev-scope="all">全部重置</button>'
+        + '</div></section>';
+
+      if (d.groups.length) {
+        html += '<section class="panel"><h2>按游戏内分组 <span class="tag">'
+          + d.groups.length + ' 组</span></h2>'
+          + '<p class="small">分组名取自游戏数据（每日塔按副本类型、集团战按难度档、'
+          + '分支活动按分部、魔女战按关卡类型），顺序与游戏内一致。</p>'
+          + d.groups.map(function (g, index) { return eventGroupPanel(d.key, g, index); }).join('')
+          + '</section>';
+      }
+
+      if (d.ungrouped.length) {
+        // 没有分组的活动（单档集团战、明日之柱等）直接把小节与战斗平铺出来
+        var flatTitle = d.groups.length ? '未归类战斗' : '章节与战斗';
+        html += '<section class="panel"><h2>' + flatTitle + ' <span class="small">'
+          + d.ungrouped.length + '</span></h2>';
+        if (!d.groups.length && d.sections.length) {
+          html += '<table class="miniTable"><thead><tr><th>剧情小节</th><th>状态</th>'
+            + '<th>可玩</th><th>操作</th></tr></thead><tbody>'
+            + d.sections.map(function (s) { return eventSectionRow(d.key, s); }).join('')
+            + '</tbody></table>';
+        }
+        html += '<table class="miniTable"><thead><tr><th>战斗</th><th>状态</th><th>通关次数</th>'
+          + '<th>首通奖励</th><th>任务条件</th><th>操作</th></tr></thead><tbody>'
+          + d.ungrouped.map(function (q) { return eventQuestRow(d.key, q); }).join('')
+          + '</tbody></table></section>';
+      } else if (!d.groups.length && d.sections.length) {
+        html += '<section class="panel"><h2>剧情小节 <span class="small">'
+          + d.sections.length + '</span></h2>'
+          + '<table class="miniTable"><thead><tr><th>剧情小节</th><th>状态</th>'
+          + '<th>可玩</th><th>操作</th></tr></thead><tbody>'
+          + d.sections.map(function (s) { return eventSectionRow(d.key, s); }).join('')
+          + '</tbody></table></section>';
+      }
+
+      // 竞技场：字段横跨 userArenaBattle 与 gameUser，两处都读，这里直接可改
+      if (d.arena) {
+        html += '<section class="panel"><h2>竞技场状态'
+          + ' <span class="tag">' + esc(d.arena.currentFreeRankClassType || '—') + '</span></h2>'
+          + '<p class="small">服务端读 <code>userArenaBattle</code> 和 <code>gameUser</code> 两处；'
+          + '两个积分字段在这里始终一起写，段位由积分推算所以只读。</p>'
+          + '<table class="miniTable"><thead><tr><th>字段</th><th>归属</th>'
+          + '<th>当前值</th><th>操作</th></tr></thead><tbody>';
+        d.arena.rows.forEach(function (row) {
+          html += '<tr><td><div>' + esc(ARENA_LABELS[row.field] || row.field) + '</div>'
+            + '<div class="small">' + esc(row.field) + '</div></td>'
+            + '<td class="small">' + esc(row.scope) + '</td>'
+            + '<td>' + (row.editable
+              ? '<input type="number" min="0" value="' + esc(row.value) + '"'
+                + ' data-event-arena-field="' + esc(row.field) + '">'
+              : '<span class="tag">' + esc(row.value) + '</span>') + '</td>'
+            + '<td>' + (row.editable
+              ? '<button class="mini" data-event-arena-save="1">写入</button>'
+              : '<span class="small">只读</span>') + '</td></tr>';
+        });
+        html += '</tbody></table>';
+        if (d.arena.rankingPeriods.length) {
+          html += '<h3>排名赛各期</h3><table class="miniTable"><thead><tr>'
+            + '<th>活动</th><th>积分</th><th>完成场次</th><th>对战天数</th><th>战报</th>'
+            + '</tr></thead><tbody>'
+            + d.arena.rankingPeriods.map(function (p) {
+                return '<tr><td>' + esc(p.eventId) + '</td><td>' + esc(p.point)
+                  + '</td><td>' + esc(p.completed) + '</td><td>' + esc(p.days)
+                  + '</td><td>' + esc(p.receipts) + '</td></tr>';
+              }).join('')
+            + '</tbody></table>';
+        } else {
+          html += '<p class="small">这份存档没有排名赛记录（profile.localArenaRanking 不存在），'
+            + '说明这一期没打过。</p>';
+        }
+        html += '<p class="small">战报存档：' + d.arena.historyCount + ' 条</p></section>';
+      }
+
+      // 活动任务（挑战表）：博物馆 25 条、scene0 6 条走这里
+      if (d.challenges.length) {
+        var chalDone = d.challenges.filter(function (c) { return c.clearedCount > 0; }).length;
+        html += '<section class="panel"><h2>活动任务 <span class="small">'
+          + chalDone + ' / ' + d.challenges.length + '</span></h2>'
+          + '<p class="small">这些任务记在挑战表里，达成次数与目标次数可直接改。</p>'
+          + '<table class="miniTable"><thead><tr><th>任务</th><th>关联关卡</th>'
+          + '<th>达成 / 目标</th><th>状态</th><th>操作</th></tr></thead><tbody>';
+        d.challenges.forEach(function (c) {
+          var done = c.count > 0 && c.clearedCount >= c.count;
+          html += '<tr class="' + (done ? 'doneRow' : '') + '">'
+            + '<td><div>' + esc(c.label) + '</div>'
+            + '<div class="small">' + esc(c.challengeId)
+            + (c.table ? ' · ' + esc(c.table) : ' · 存档无记录') + '</div></td>'
+            + '<td class="small">' + (c.questBattleId ? esc(c.questBattleId) : '—')
+            + (c.note ? '<br>' + esc(c.note) : '') + '</td>'
+            + '<td><input type="number" min="0" value="' + esc(c.clearedCount) + '"'
+            + ' data-chal-done="' + c.challengeId + '">'
+            + ' / <input type="number" min="0" value="' + esc(c.count) + '"'
+            + ' data-chal-target="' + c.challengeId + '"></td>'
+            + '<td>' + (done ? '<span class="tag ok">已达成</span>'
+              : (c.clearedCount > 0 ? '<span class="tag">进行中</span>'
+                : '<span class="tag">未开始</span>')) + '</td>'
+            + '<td><button class="mini" data-chal-save="' + c.challengeId + '">写入</button>'
+            + '<button class="mini" data-chal-fill="' + c.challengeId + '"'
+            + ' data-chal-target-val="' + esc(c.count) + '">补满</button></td></tr>';
+        });
+        html += '</tbody></table></section>';
+      }
+
+      if (!d.sections.length && !d.quests.length && !d.challenges.length && !d.arena) {
+        html += '<section class="panel"><h2>没有独立状态字段</h2>'
+          + '<p class="small">' + esc(eventFamilyLabel(d.family))
+          + ' 在数据包里只有活动条目，没有小节、战斗或挑战行，存档也没有对应状态。</p></section>';
+      }
+
+      $('main').innerHTML = html;
+      $('main').querySelector('[data-event-back]').addEventListener('click', function () {
+        S.eventSel = null;
+        render();
+      });
+      $('main').querySelectorAll('[data-goto-tab]').forEach(function (b) {
+        b.addEventListener('click', function () {
+          S.eventSel = null;
+          S.tab = b.getAttribute('data-goto-tab');
+          syncHash();
+          renderTabs();
+          render();
+        });
+      });
+      $('main').querySelectorAll('details.tree').forEach(function (node) {
+        node.addEventListener('toggle', function () {
+          var key = node.getAttribute('data-key');
+          if (key) { S.open[key] = node.open; }
+        });
+      });
+      $('main').querySelectorAll('[data-ev-op]').forEach(function (b) {
+        b.addEventListener('click', function () {
+          edit([{ op: b.getAttribute('data-ev-op'), key: S.eventSel,
+                  scope: b.getAttribute('data-ev-scope'),
+                  // 一键通关默认连首通奖励、任务条件、活动任务一起处理
+                  rewardDone: true, challenges: true, claimChallenges: true }]);
+        });
+      });
+      $('main').querySelectorAll('[data-ev-group]').forEach(function (b) {
+        b.addEventListener('click', function (event) {
+          event.preventDefault();
+          edit([{ op: 'event.groupSet', key: b.getAttribute('data-ev-group-key'),
+                  group: b.getAttribute('data-ev-group'),
+                  cleared: b.getAttribute('data-ev-group-to') === '1' }]);
+        });
+      });
+      $('main').querySelectorAll('[data-ev-sec]').forEach(function (b) {
+        b.addEventListener('click', function () {
+          edit([{ op: 'event.sectionSet', key: b.getAttribute('data-ev-sec-key'),
+                  sectionId: Number(b.getAttribute('data-ev-sec')),
+                  cleared: b.getAttribute('data-ev-sec-to') === '1' }]);
+        });
+      });
+      $('main').querySelectorAll('[data-ev-q]').forEach(function (b) {
+        b.addEventListener('click', function () {
+          edit([{ op: 'event.questSet', key: b.getAttribute('data-ev-q-key'),
+                  questBattleId: Number(b.getAttribute('data-ev-q')),
+                  cleared: b.getAttribute('data-ev-q-to') === '1' }]);
+        });
+      });
+      $('main').querySelectorAll('[data-ev-reward]').forEach(function (b) {
+        b.addEventListener('click', function () {
+          edit([{ op: 'event.questSet', key: b.getAttribute('data-ev-reward-key'),
+                  questBattleId: Number(b.getAttribute('data-ev-reward')),
+                  rewardDone: b.getAttribute('data-ev-reward-to') === '1' }]);
+        });
+      });
+      $('main').querySelectorAll('[data-ev-ms]').forEach(function (b) {
+        b.addEventListener('click', function () {
+          var index = Number(b.getAttribute('data-ev-ms-index'));
+          var questId = Number(b.getAttribute('data-ev-ms'));
+          var wasOn = b.classList.contains('on');
+          var op = { op: 'event.questSet', key: b.getAttribute('data-ev-ms-key'),
+                     questBattleId: questId, missions: [] };
+          // 服务端要求一次给全三个任务，未点的那两项保持当前状态
+          var row = b.closest('tr');
+          row.querySelectorAll('[data-ev-ms]').forEach(function (other) {
+            var otherIndex = Number(other.getAttribute('data-ev-ms-index'));
+            var otherOn = other.classList.contains('on');
+            op.missions.push(otherIndex === index ? !wasOn : otherOn ? true : false);
+          });
+          edit([op]);
+        });
+      });
+      $('main').querySelectorAll('[data-ev-count]').forEach(function (input) {
+        input.addEventListener('change', function () {
+          var value = readInteger(input, 0, 999999);
+          if (value === null) { return; }
+          edit([{ op: 'event.questSet', key: input.getAttribute('data-ev-count-key'),
+                  questBattleId: Number(input.getAttribute('data-ev-count')),
+                  clearCount: value }]);
+        });
+      });
+      $('main').querySelectorAll('[data-event-arena-save]').forEach(function (button) {
+        button.addEventListener('click', function () {
+          var input = button.closest('tr').querySelector('[data-event-arena-field]');
+          var value = readInteger(input, 0, 999999);
+          if (value === null) { return; }
+          var op = { op: 'arena.set' };
+          op[input.getAttribute('data-event-arena-field')] = value;
+          edit([op]);
+        });
+      });
+      $('main').querySelectorAll('[data-chal-save]').forEach(function (button) {
+        button.addEventListener('click', function () {
+          var id = button.getAttribute('data-chal-save');
+          var row = button.closest('tr');
+          var doneInput = row.querySelector('[data-chal-done]');
+          var targetInput = row.querySelector('[data-chal-target]');
+          var done = readInteger(doneInput, 0, 999999);
+          if (done === null) { return; }
+          var target = readInteger(targetInput, 0, 999999);
+          if (target === null) { return; }
+          edit([{ op: 'event.challengeSet', key: S.eventSel, challengeId: Number(id),
+                  clearedCount: done, count: target }]);
+        });
+      });
+      $('main').querySelectorAll('[data-chal-fill]').forEach(function (button) {
+        button.addEventListener('click', function () {
+          var id = button.getAttribute('data-chal-fill');
+          var target = Number(button.getAttribute('data-chal-target-val')) || 0;
+          if (!target) {
+            toast('这个任务没有目标次数');
+            return;
+          }
+          edit([{ op: 'event.challengeSet', key: S.eventSel, challengeId: Number(id),
+                  clearedCount: target }]);
+        });
+      });
+    });
+  }
+
+  function renderEvents() {
+    if (S.eventSel) { return renderEventDetail(); }
+    var tabId = 'events';
+    var page = pageOf(tabId);
+    var only = (S.eventsNav && S.eventsNav.only) || '';
+    var family = (S.eventsNav && S.eventsNav.family) || '';
+    var url = '/api/view/events?q=' + encodeURIComponent(page.q || '')
+      + '&only=' + encodeURIComponent(only)
+      + '&family=' + encodeURIComponent(family)
+      + '&offset=' + page.offset + '&limit=500';
+    return paintCurrent(api(url), function (data) {
+      var html = '<div class="toolbar">'
+        + '<input type="text" data-search placeholder="搜索活动名或活动号">'
+        + '<select data-event-only>'
+        + '<option value="">全部</option>'
+        + '<option value="cleared"' + (only === 'cleared' ? ' selected' : '') + '>已通关</option>'
+        + '<option value="uncleared"' + (only === 'uncleared' ? ' selected' : '') + '>未通关</option>'
+        + '<option value="untouched"' + (only === 'untouched' ? ' selected' : '') + '>存档无记录</option>'
+        + '</select>'
+        + '<select data-event-family><option value="">族：全部</option>'
+        + (data.families || []).map(function (f) {
+            return '<option value="' + esc(f.key) + '"'
+              + (f.key === family ? ' selected' : '') + '>' + esc(eventFamilyLabel(f.key))
+              + ' (' + f.count + ')</option>';
+          }).join('')
+        + '</select>'
+        + '<span class="spacer"></span>'
+        + '<span class="small">' + data.total + ' / ' + data.catalogTotal + ' 个活动</span></div>';
+
+      if (!data.rows.length) {
+        html += '<div class="empty">没有匹配的活动</div>';
+      } else {
+        html += '<table class="miniTable"><thead><tr>'
+          + '<th>活动</th><th>分组</th><th>时间</th><th>剧情</th><th>战斗</th><th>操作</th>'
+          + '</tr></thead><tbody>';
+        data.rows.forEach(function (row) {
+          var label = row.name || (eventFamilyLabel(row.family) + ' ' + row.eventId);
+          var secText = row.sectionCount
+            ? row.sectionCleared + ' / ' + row.sectionCount : '—';
+          var questText = row.questCount
+            ? row.questCleared + ' / ' + row.questCount : '—';
+          var badge = row.questCount && row.questCleared === row.questCount
+            ? '<span class="tag ok">已通关</span>'
+            : (row.touched ? '<span class="tag">进行中</span>' : '<span class="tag">未开始</span>');
+          var groupTags = (row.groups || []).slice(0, 5).map(function (g) {
+            return '<span class="tag">' + esc(g) + '</span>';
+          }).join(' ');
+          if ((row.groups || []).length > 5) {
+            groupTags += ' <span class="small">+' + (row.groups.length - 5) + '</span>';
+          }
+          html += '<tr>'
+            + '<td><button class="mini" data-event-open="' + esc(row.key) + '">' + esc(label) + '</button> '
+            + badge + '</td>'
+            + '<td class="small">' + (groupTags || '—') + '</td>'
+            + '<td class="small">' + esc(row.start || '') + '<br>' + esc(row.end || '') + '</td>'
+            + '<td class="small">' + secText + '</td>'
+            + '<td class="small">' + questText + '</td>'
+            + '<td><button class="mini" data-event-clear="' + esc(row.key) + '">通关</button>'
+            + '<button class="mini" data-event-reset="' + esc(row.key) + '">重置</button></td>'
+            + '</tr>';
+        });
+        html += '</tbody></table>';
+      }
+      $('main').innerHTML = html;
+      searchBox(tabId, '搜索活动', render);
+
+      var onlyEl = $('main').querySelector('[data-event-only]');
+      onlyEl.value = only;
+      onlyEl.addEventListener('change', function () {
+        S.eventsNav = { only: onlyEl.value, family: family };
+        page.offset = 0;
+        render();
+      });
+      var famEl = $('main').querySelector('[data-event-family]');
+      famEl.addEventListener('change', function () {
+        S.eventsNav = { only: only, family: famEl.value };
+        page.offset = 0;
+        render();
+      });
+      $('main').querySelectorAll('[data-event-open]').forEach(function (b) {
+        b.addEventListener('click', function () {
+          S.eventSel = b.getAttribute('data-event-open');
+          render();
+        });
+      });
+      $('main').querySelectorAll('[data-event-clear]').forEach(function (b) {
+        b.addEventListener('click', function () {
+          edit([{ op: 'event.clear', key: b.getAttribute('data-event-clear') }]);
+        });
+      });
+      $('main').querySelectorAll('[data-event-reset]').forEach(function (b) {
+        b.addEventListener('click', function () {
+          edit([{ op: 'event.reset', key: b.getAttribute('data-event-reset') }]);
+        });
+      });
+    });
+  }
+
   function renderChapters() {
     if (S.sectionSel) { return renderSectionDetail(); }
     if (S.chapterMap) { return renderChapterMap(); }
@@ -4058,8 +4548,9 @@ function renderSectionDetail() {
       var html = '<div class="toolbar"><button data-clear>全部章节标记已通</button>'
         + '<button data-reset>全部章节标记未通</button><span class="spacer"></span>'
         + '<span class="small">共 ' + data.total + ' 章</span></div>'
-        + '<p class="small policyNote">策略：<b>整章通关</b> 把该章全部小节设为已通关；'
-        + '<b>整章解锁</b> 与解锁时的自动补齐只补<b>最小集</b>（开出下一章所需的小节，树上标「必需」）。</p>';
+        + '<p class="small policyNote">策略：<b>整章通关</b> 把该章全部小节设为已通关。'
+        + '章节的「已通」状态由内部小节自动推导——有不没通关的小节就不会显示已通；'
+        + '下一章的入口也只在当前章真的全部通关后打开。</p>';
       var groups = [];
       var groupIndex = {};
       data.rows.forEach(function (row) {
@@ -4081,31 +4572,25 @@ function renderSectionDetail() {
             + '<td class="num">' + esc(row.clearedSections) + ' / ' + esc(row.sectionCount)
             + (row.requiredCount ? '<span class="small">（必需 ' + esc(row.requiredCleared) + '/'
               + esc(row.requiredCount) + '）</span>' : '') + '</td><td>'
-            + '<button class="mini toggle" data-chapter="' + esc(row.chapterId) + '" data-on="'
-            + (row.cleared ? '1' : '0') + '">' + (row.cleared ? '已通' : '未通') + '</button></td><td>'
-            + '<button class="mini" data-chapter-run="' + esc(row.chapterId) + '">'
-            + (row.hasQuests ? '整章通关' : '剧情通关') + '</button> '
-            + '<button class="mini" data-chapter-unlock="' + esc(row.chapterId) + '">整章解锁</button>'
+            + (row.cleared ? '<span class="tag ok">已通关</span>'
+              : (row.clearedSections > 0 ? '<span class="tag">进行中</span>'
+                : '<span class="tag">未开始</span>')) + '</td><td>'
+            + (row.cleared
+              ? '<button class="mini" data-chapter-run="' + esc(row.chapterId)
+                + '" data-run-to="0">整章回退</button>'
+              : '<button class="mini" data-chapter-run="' + esc(row.chapterId)
+                + '" data-run-to="1">' + (row.hasQuests ? '整章通关' : '剧情通关') + '</button>')
             + ' <button class="mini" data-chapter-tree="' + esc(row.chapterId) + '">详情</button>'
             + '</td></tr>';
         });
         html += '</tbody></table></section>';
       });
       $('main').innerHTML = html;
-      $('main').querySelectorAll('[data-chapter]').forEach(function (button) {
-        button.addEventListener('click', function () {
-          edit([{ op: 'chapter.set', chapterId: Number(button.getAttribute('data-chapter')),
-            cleared: button.getAttribute('data-on') !== '1' }]);
-        });
-      });
       $('main').querySelectorAll('[data-chapter-run]').forEach(function (button) {
         button.addEventListener('click', function () {
-          edit([{ op: 'chapter.clear', chapterId: Number(button.getAttribute('data-chapter-run')), cleared: true }]);
-        });
-      });
-      $('main').querySelectorAll('[data-chapter-unlock]').forEach(function (button) {
-        button.addEventListener('click', function () {
-          edit([{ op: 'chapter.unlock', chapterId: Number(button.getAttribute('data-chapter-unlock')) }]);
+          edit([{ op: 'chapter.clear',
+                  chapterId: Number(button.getAttribute('data-chapter-run')),
+                  cleared: button.getAttribute('data-run-to') === '1' }]);
         });
       });
       $('main').querySelectorAll('[data-chapter-tree]').forEach(function (button) {

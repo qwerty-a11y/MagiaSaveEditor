@@ -240,6 +240,14 @@ class Handler(BaseHTTPRequestHandler):
                 return {"ok": True, **editor.chara_catalog(text, offset, limit)}
             if name == "items-families":
                 return {"ok": True, **editor.item_families(query.get("scope") or "player")}
+            if name == "arena":
+                return {"ok": True, **editor.arena_view()}
+            if name == "events":
+                return {"ok": True, **editor.events_view(
+                    query.get("family"), query.get("q"), query.get("only"),
+                    offset, limit)}
+            if name == "event":
+                return {"ok": True, **editor.event_detail(query.get("key"))}
             if name == "items-timelines":
                 return {"ok": True, **editor.item_timelines_view(
                     query.get("year"), query.get("family"), query.get("scope") or "player")}

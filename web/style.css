@@ -330,6 +330,25 @@ details.tree summary button { margin-left: 4px; }
 .missions .mini { padding: 1px 7px; min-width: 26px; }
 button.toggle { min-width: 62px; }
 
+/* ---- 活动详情：分组内的小节 / 战斗表 ---- */
+details.tree > summary .spacer { flex: 1; }
+details.tree > summary button.mini { padding: 2px 8px; font-size: 11.5px; }
+#main details.tree table.miniTable { margin: 2px 0 8px; }
+#main details.tree table.miniTable th { font-size: 11.5px; }
+#main details.tree table.miniTable td { vertical-align: middle; }
+#main details.tree table.miniTable td input[type=number] {
+  width: 78px;
+  padding: 3px 6px;
+  font-size: 12px;
+  text-align: right;
+}
+#main details.tree table.miniTable td .small { color: var(--muted); font-size: 11px; }
+button.mini.on {
+  border-color: var(--ok);
+  color: var(--ok);
+}
+tr.doneRow td { background: rgba(180, 108, 255, .07); }
+
 /* ---- 选项卡 ---- */
 .subtabs { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 14px; }
 .subtab {
