@@ -26,6 +26,11 @@ class ChapterGraph:
         meta = self.chapters.get(str(chapter_id)) or {}
         return [int(x) for x in meta.get("sections") or []]
 
+    def quests_of_section(self, section_id):
+        """某一节下的小节任务 id（来自 unlocks.json 的 bySection）。"""
+        entry = self.by_section.get(str(section_id)) or {}
+        return [int(x) for x in entry.get("requiredQuestIds") or []]
+
     def parents_of(self, chapter_id):
         return [int(x) for x in self.prerequisites.get(str(chapter_id)) or []]
 

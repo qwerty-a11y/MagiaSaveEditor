@@ -131,15 +131,17 @@ def main():
           "%s %d/%d" % (flag, done, total))
     check("回退后无不一致", not inconsistent(rollback), str(inconsistent(rollback)[:3]))
 
-    # ---- store 的记脏位是唯一触发依据
-    probe = open_editor("granularity-dirty")
-    probe._store = None
+    # ---- 推论层无状态：sync 可重复调用且结果稳定
+    probe = open_editor("granularity-idempotent")
+    probe._board_cache = None
     working = json.loads(json.dumps(probe.profile))
-    store = probe.store(working)
-    check("初始不脏", store.dirty is False)
-    store.mark_cleared("section", ids[0], True)
-    check("写事实后自动记脏", store.dirty is True,
-          "%s" % (store.touched_fields,))
+    board = probe.progress(working)
+    first = board.sync()
+    second = board.sync()
+    check("sync 首次有效果", isinstance(first, dict), str(first))
+    check("sync 幂等（第二次无改动）",
+          second.get("chapters") == 0 and second.get("entrances") == 0,
+          str(second))
 
     print()
     print("跨粒度一致性 全部通过")
