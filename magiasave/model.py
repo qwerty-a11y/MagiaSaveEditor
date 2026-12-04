@@ -313,8 +313,9 @@ class Editor:
     # ------------------------------------------------------------ 事实 / 推论
     #
     # 题材层（事实）只有 userSectionList / userQuestBattleList；
-    # 章节状态与入口 canPlay 都是推论。所有写入走 ProgressStore（它会记脏），
-    # 推论由 ProgressSync 唯一决定。任何 op 都不再直接碰裸 dict。
+    # 章节状态与入口 canPlay 都是推论。事实层写入走 ProgressBoard，
+    # 推论由 ProgressBoard.sync() 唯一决定，apply() 每次收尾都跑一次。
+    # 活动族（_op_event_*）因形态差异大走 _DictRow 兼容层直写，其余一律经板块。
 
     @property
     def chapter_graph(self):
