@@ -20,8 +20,9 @@ class CharaBoard:
         "doppel": "userDoppelList",
     }
 
-    def __init__(self, store, peers=None):
+    def __init__(self, store, stamp=None, peers=None):
         self.store = store
+        self.stamp = stamp
         self.peers = peers or {}
 
     # ---- 读

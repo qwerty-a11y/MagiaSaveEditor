@@ -19,6 +19,7 @@ from .catalog import STATUS_META, Catalog
 from .errors import ValidationError
 from .chaptergraph import ChapterGraph
 from .store import StateStore
+from .boards import build_boards
 from .boards.progress import ProgressBoard
 from .progresssync import ProgressSync
 from .masters import Masters
@@ -323,20 +324,30 @@ class Editor:
             self._graph = ChapterGraph(self.unlocks_catalog())
         return self._graph
 
-    def progress(self, profile, stamp=None, keep_transient=False):
-        """剧情进度板块。所有小节/战斗/章节的读写都走它。"""
+    def boards(self, profile, stamp=None):
+        """当前事务的全部板块。板块之间通过 peers 互相调用，不互掏表。"""
         state = profile["state"]
         cache = getattr(self, "_board_cache", None)
         if cache is None or cache[0] is not state:
-            board = ProgressBoard(
-                StateStore(state), self.chapter_graph,
+            built = build_boards(
+                state, graph=self.chapter_graph,
                 baseline=(getattr(self, "_tx_baseline", None) or self._session_baseline),
                 stamp=stamp or self.stamp())
-            self._board_cache = (state, board)
-        board = self._board_cache[1]
-        board.stamp = stamp or self.stamp()
-        board.baseline = (getattr(self, "_tx_baseline", None) or self._session_baseline)
-        return board
+            self._board_cache = (state, built)
+        boards = self._board_cache[1]
+        stamp = stamp or self.stamp()
+        baseline = (getattr(self, "_tx_baseline", None) or self._session_baseline)
+        for board in boards.values():
+            board.stamp = stamp
+            if hasattr(board, "baseline"):
+                board.baseline = baseline
+        return boards
+
+    def board(self, name, profile=None, stamp=None):
+        return self.boards(profile or self.profile, stamp)[name]
+
+    def progress(self, profile, stamp=None):
+        return self.boards(profile, stamp)["progress"]
 
     def sync_progress(self, profile, stamp=None, keep_transient=False):
         """把事实推导成推论。四条编辑路径共用这一个实现。"""
@@ -1370,20 +1381,11 @@ class Editor:
                 "createdAt": stamp,
             })
             delta[cell.get("type")] = delta.get(cell.get("type"), 0) + int(cell.get("value") or 0)
-        status_rows = profile["state"].setdefault("userStatusList", [])
+        status_board = self.board("status", profile)
         forces = 0
         for status_id, value in delta.items():
-            row = None
-            for candidate in status_rows:
-                if str(candidate.get("statusId")) == status_id:
-                    row = candidate
-                    break
-            if row is None:
-                row = {"userId": profile["state"]["gameUser"]["userId"], "statusId": status_id,
-                       "point": 0, "checkPeriod": 0, "periodicPoint": 0,
-                       "checkedAt": stamp, "createdAt": stamp}
-                status_rows.append(row)
-            row["point"] = int(row.get("point") or 0) + value
+            current = status_board.point(status_id)
+            status_board.set_point(status_id, current + value)
             forces += value * member_count
         extra.add("state.userCharaAtbEnhancementCellList")
         extra.add("state.userStatusList")
@@ -1813,15 +1815,20 @@ class Editor:
         return {"rows": rows}
 
     def _op_piece_material(self, profile, op, _force, extra):
+        """把某个结晶的持有数量调到指定值（多了删、少了补新实例）。"""
         piece_id = _int(op.get("pieceId"), "pieceId", 1)
         count = _int(op.get("count"), "count", 0, 9999)
-        rows = profile["state"].setdefault("userPieceList", [])
-        instances = [row for row in rows if str(row.get("pieceId")) == str(piece_id)]
+        board = self.board("piece", profile)
+        instances = [row for row in board.pieces()
+                     if str(row.get("pieceId")) == str(piece_id)]
         current = len(instances)
         if count == current:
             raise ValidationError("数量没变", code="already_present")
         if count > current:
             master = self.masters.piece(piece_id)
+            if not master:
+                raise ValidationError("结晶 %s 没有成长数据" % piece_id,
+                                      code="missing_growth_master")
             stamp = self.stamp()
             for _offset in range(count - current):
                 row = {
@@ -1838,14 +1845,13 @@ class Editor:
                     "archive": 0,
                     "createdAt": stamp,
                 }
-                if master:
-                    row.update(growth.piece_stats(master, 1, 0))
-                rows.append(row)
+                row.update(growth.piece_stats(master, 1, 0))
+                board.add(row)
         else:
             for row in instances[count:]:
-                rows.remove(row)
+                board.remove(row.get("id"))
         extra.add("state.userPieceList")
-
+        return {"pieceId": piece_id, "count": count}
     def piece_master_view(self, piece_id):
         """结晶的静态信息（未拥有也能看）：描述、技能、基础与满级数值。"""
         detail = (self.pieces_detail_catalog().get("pieces") or {}).get(str(piece_id)) or {}
@@ -3430,42 +3436,36 @@ class Editor:
         extra.add("state.gameUser." + field)
 
     def _op_player_set(self, profile, op, _force, extra):
-        """昵称在 state.user.loginName，个人简介在 gameUser.comment；ID 之类不允许改。"""
         field = op.get("field")
         value = op.get("value")
         if field == "loginName":
-            target = profile["state"].setdefault("user", {})
             if not isinstance(value, str) or not value.strip():
                 raise ValidationError("昵称不能为空", code="invalid_value")
             if len(value) > 24:
                 raise ValidationError("昵称最长 24 个字符", code="invalid_value")
-            target["loginName"] = value.strip()
+            profile["state"]["user"]["loginName"] = value.strip()
             extra.add("state.user.loginName")
-            return
+            return {"field": field}
         if field == "comment":
-            target = profile["state"]["gameUser"]
             if not isinstance(value, str):
                 raise ValidationError("简介必须是字符串", code="invalid_value")
             if len(value) > 200:
                 raise ValidationError("简介最长 200 个字符", code="invalid_value")
-            target["comment"] = value
+            profile["state"]["gameUser"]["comment"] = value
             extra.add("state.gameUser.comment")
-            return
+            return {"field": field}
         raise ValidationError("不允许修改玩家字段: %r" % (field,), code="protected_path")
-
     def _op_money_set(self, profile, op, _force, extra):
         kind = op.get("kind")
         amount = _int(op.get("value"), kind, 0, 2 ** 53 - 1)
+        board = self.board("item", profile)
+        if not board.set_money(kind, amount):
+            return {"kind": kind, "unchanged": True}
         if kind == "riche":
-            profile["state"]["gameUser"]["riche"] = amount
             extra.add("state.gameUser.riche")
-            return
-        if kind in ("MONEY", "PRESENTED_MONEY", "YELL", "ARENA_COIN", "PRISM", "GACHA_TICKET",
-                    "SCENEZERO_PLAY_TICKET"):
-            self._op_item_set(profile, {"itemId": kind, "quantity": amount}, False, extra)
-            return
-        raise ValidationError("未知货币类型: %r" % (kind,), code="invalid_value")
-
+        else:
+            extra.add("state.userItemList[itemId=%s].quantity" % kind)
+        return {"kind": kind, "value": amount}
     # ---- 道具 / 礼物
 
     def _op_chara_add(self, profile, op, _force, extra):
@@ -3541,42 +3541,31 @@ class Editor:
     def _op_item_set(self, profile, op, _force, extra):
         code = op.get("itemId")
         quantity = _int(op.get("quantity"), "quantity", 0, 2 ** 53 - 1)
-        row = self._ensure_row(profile, "userItemList", "itemId", code, {
-            "userId": profile["state"]["gameUser"]["userId"], "quantity": 0, "total": 0,
-            "environmentId": "COMMON", "createdAt": self.stamp()})
-        row["quantity"] = quantity
-        if op.get("total") is not None:
-            row["total"] = _int(op.get("total"), "total", 0, 2 ** 53 - 1)
+        total = op.get("total")
+        total = _int(total, "total", 0, 2 ** 53 - 1) if total is not None else None
+        board = self.board("item", profile)
+        board.set_item(code, quantity, total)
         extra.add("state.userItemList[itemId=%s].quantity" % code)
-
+        return {"itemId": code, "quantity": quantity}
     def _op_item_add(self, profile, op, _force, extra):
         code = op.get("itemId")
         delta = _int(op.get("quantity"), "quantity", -2 ** 53 + 1, 2 ** 53 - 1)
-        row = self._ensure_row(profile, "userItemList", "itemId", code, {
-            "userId": profile["state"]["gameUser"]["userId"], "quantity": 0, "total": 0,
-            "environmentId": "COMMON", "createdAt": self.stamp()})
-        current = _int(row.get("quantity") or 0, "quantity", 0, 2 ** 53 - 1)
-        row["quantity"] = max(0, current + delta)
+        board = self.board("item", profile)
+        board.add_item(code, delta)
         extra.add("state.userItemList[itemId=%s].quantity" % code)
-
+        return {"itemId": code, "delta": delta}
     def _op_item_delete(self, profile, op, _force, extra):
         code = op.get("itemId")
-        rows = profile["state"].get("userItemList") or []
-        keep = [row for row in rows if str(row.get("itemId")) != str(code)]
-        if len(keep) == len(rows):
+        if not self.board("item", profile).delete_item(code):
             raise ValidationError("没有该道具: %s" % code, code="path_missing")
-        profile["state"]["userItemList"] = keep
         extra.add("state.userItemList")
-
+        return {"itemId": code, "deleted": True}
     def _op_gift_set(self, profile, op, _force, extra):
         gift_id = op.get("giftId")
         quantity = _int(op.get("quantity"), "quantity", 0, 2 ** 53 - 1)
-        row = self._ensure_row(profile, "userGiftList", "giftId", gift_id, {
-            "userId": profile["state"]["gameUser"]["userId"], "quantity": 0, "total": 0,
-            "createdAt": self.stamp()})
-        row["quantity"] = quantity
+        self.board("item", profile).set_gift(gift_id, quantity)
         extra.add("state.userGiftList[giftId=%s].quantity" % gift_id)
-
+        return {"giftId": gift_id, "quantity": quantity}
     # ---- 状态点
 
     def _op_status_set(self, profile, op, _force, extra):
@@ -3584,21 +3573,15 @@ class Editor:
         point = _int(op.get("point"), "point", 0, 2 ** 53 - 1)
         if not status_id:
             raise ValidationError("statusId 必填", code="invalid_value")
-        row = self._ensure_row(profile, "userStatusList", "statusId", status_id, {
-            "userId": profile["state"]["gameUser"]["userId"], "point": 0,
-            "checkedAt": self.stamp(), "createdAt": self.stamp()})
-        row["point"] = point
-        extra.add("state.userStatusList[statusId=%s].point" % status_id)
         meta = STATUS_META.get(status_id) or {}
         max_id = op.get("maxStatusId") or meta.get("max")
-        if op.get("maxPoint") is not None and max_id:
-            max_point = _int(op["maxPoint"], "maxPoint", 0, 2 ** 53 - 1)
-            max_row = self._ensure_row(profile, "userStatusList", "statusId", max_id, {
-                "userId": profile["state"]["gameUser"]["userId"], "point": 0,
-                "checkedAt": self.stamp(), "createdAt": self.stamp()})
-            max_row["point"] = max_point
+        max_point = op.get("maxPoint")
+        max_point = _int(max_point, "maxPoint", 0, 2 ** 53 - 1) if max_point is not None else None
+        self.board("status", profile).set_pair(status_id, point, max_id, max_point)
+        extra.add("state.userStatusList[statusId=%s].point" % status_id)
+        if max_id and max_point is not None:
             extra.add("state.userStatusList[statusId=%s].point" % max_id)
-
+        return {"statusId": status_id, "point": point}
     # ---- 卡片（数值只读，按等级推算）
 
     def _find_card(self, profile, op):
@@ -3626,8 +3609,10 @@ class Editor:
             raise ValidationError("卡片 %s 属于角色 %s，不是 %s"
                                   % (card_id, master.get("charaNo"), chara_id), code="card_owner_mismatch")
         owner = profile["state"]["gameUser"]["userId"]
-        cards = profile["state"].setdefault("userCardList", [])
-        charas = profile["state"].setdefault("userCharaList", [])
+        card_board = self.board("card", profile)
+        chara_board = self.board("chara", profile)
+        cards = card_board.cards()
+        charas = chara_board.all_rows()
         target_chara = master.get("charaNo")
 
         # 先按角色判重：已经持有该角色任何星级都不允许再来一张
@@ -3753,16 +3738,17 @@ class Editor:
 
     def _op_card_set(self, profile, op, _force, extra):
         card = self._find_card(profile, op)
+        board = self.board("card", profile)
+        uid = card.get("id")
         field = op.get("field")
         if field in ("attack", "defense", "hp"):
-            # 游戏内 battle.js 对 card.* 只做非负整数与非零校验，不比对等级推算值，
-            # 所以这里允许直接写；要恢复成推算值用 card.restoreStats。
-            # userTotalForces 是增量维护的，白板变了必须同步，否则战斗结算会算出负增量，
-            # 抛 invalid_result_total_forces（409）。
+            # battle.js 对 card.* 只做非负整数与非零校验，不比对等级推算值，
+            # 所以允许直接写；要恢复成推算值用 card.restoreStats。
+            # userTotalForces 是增量维护的，白板变了必须同步，否则结算会算出负增量。
             old_sum = self._card_force_sum(card)
-            card[field] = _int(op.get("value"), field, 1, 2 ** 53 - 1)
+            board.set_field(uid, field, _int(op.get("value"), field, 1, 2 ** 53 - 1))
             self._sync_forces(profile, self._card_force_sum(card) - old_sum, extra)
-            extra.add("state.userCardList[id=%s].%s" % (card.get("id"), field))
+            extra.add("state.userCardList[id=%s].%s" % (uid, field))
             return
         if field not in ("level", "experience", "magiaLevel", "revision", "displayCardId", "enabled",
                          "customized1", "customized2", "customized3", "customized4",
@@ -3770,20 +3756,20 @@ class Editor:
             raise ValidationError("不允许修改卡片字段: %r" % (field,), code="invalid_value")
         if field in ("enabled", "customized1", "customized2", "customized3", "customized4",
                      "customized5", "customized6"):
-            card[field] = _bool(op.get("value"), field)
-            extra.add("state.userCardList[id=%s].%s" % (card.get("id"), field))
+            board.set_field(uid, field, _bool(op.get("value"), field))
+            extra.add("state.userCardList[id=%s].%s" % (uid, field))
             return
         if field == "displayCardId":
-            card[field] = _int(op.get("value"), field, 1, 2 ** 53 - 1)
-            extra.add("state.userCardList[id=%s].%s" % (card.get("id"), field))
+            board.set_field(uid, field, _int(op.get("value"), field, 1, 2 ** 53 - 1))
+            extra.add("state.userCardList[id=%s].%s" % (uid, field))
             return
         if field == "revision":
-            card[field] = _int(op.get("value"), field, 0, 3)
-            extra.add("state.userCardList[id=%s].revision" % card.get("id"))
+            board.set_field(uid, field, _int(op.get("value"), field, 0, 3))
+            extra.add("state.userCardList[id=%s].revision" % uid)
             return
         if field == "magiaLevel":
-            card[field] = _int(op.get("value"), field, 1, 5)
-            extra.add("state.userCardList[id=%s].magiaLevel" % card.get("id"))
+            board.set_field(uid, field, _int(op.get("value"), field, 1, 5))
+            extra.add("state.userCardList[id=%s].magiaLevel" % uid)
             return
         master = self.masters.card(card.get("cardId"))
         if not master:
@@ -3798,10 +3784,10 @@ class Editor:
         else:
             level = _int(card.get("level"), "level", 1, growth.card_max_level(master["rank"]))
             cap = growth.card_experience_cap(level, master["rank"])
-            card["experience"] = _int(op.get("value"), "experience", 0, max(0, cap - 1) if cap else 0)
+            card["experience"] = _int(op.get("value"), "experience", 0,
+                                      max(0, cap - 1) if cap else 0)
         for key in ("level", "experience", "attack", "defense", "hp"):
-            extra.add("state.userCardList[id=%s].%s" % (card.get("id"), key))
-
+            extra.add("state.userCardList[id=%s].%s" % (uid, key))
     # ---- 离线覆盖区（APK 版 1.7.4 的独立加算方案）
     #
     # 游戏服务端对 canPiece 白板有硬校验（unverified_piece_stats），直接改 piece.attack
@@ -4119,20 +4105,23 @@ class Editor:
 
     def _op_piece_set(self, profile, op, _force, extra):
         piece = self._find_piece(profile, op)
+        board = self.board("piece", profile)
+        uid = piece.get("id")
         field = op.get("field")
         if field in ("attack", "defense", "hp"):
+            # 结晶数值被服务端硬校验（unverified_piece_stats），只能靠等级/突破推算
             raise ValidationError(
                 "attack/defense/hp 由等级与突破推算，不能直接改；请改 level / lbCount",
                 code="stat_readonly")
         if field not in ("level", "lbCount", "experience", "protect", "archive"):
             raise ValidationError("不允许修改结晶字段: %r" % (field,), code="invalid_value")
         if field == "protect":
-            piece[field] = _bool(op.get("value"), field)
-            extra.add("state.userPieceList[id=%s].protect" % piece.get("id"))
+            board.set_field(uid, field, _bool(op.get("value"), field))
+            extra.add("state.userPieceList[id=%s].protect" % uid)
             return
         if field == "archive":
-            piece[field] = _int(op.get("value"), field, 0, 2 ** 53 - 1)
-            extra.add("state.userPieceList[id=%s].archive" % piece.get("id"))
+            board.set_field(uid, field, _int(op.get("value"), field, 0, 2 ** 53 - 1))
+            extra.add("state.userPieceList[id=%s].archive" % uid)
             return
         master = self.masters.piece(piece.get("pieceId"))
         if not master:
@@ -4141,24 +4130,25 @@ class Editor:
         lb_count = piece.get("lbCount") or 0
         if field == "lbCount":
             lb_count = _int(op.get("value"), "lbCount", 0, 4)
-            piece["lbCount"] = lb_count
+            board.set_field(uid, "lbCount", lb_count)
         level = piece.get("level")
         cap = growth.piece_max_level(master["rank"], lb_count)
         if field == "level":
             level = _int(op.get("value"), "level", 1, cap)
-            piece["level"] = level
-            piece["experience"] = 0
+            board.set_field(uid, "level", level)
+            board.set_field(uid, "experience", 0)
         elif field == "experience":
             level = _int(level, "level", 1, cap)
             cap_exp = growth.piece_experience_cap(level, master["rank"], lb_count)
-            piece["experience"] = _int(op.get("value"), "experience", 0, max(0, cap_exp - 1) if cap_exp else 0)
+            board.set_field(uid, "experience",
+                            _int(op.get("value"), "experience", 0,
+                                 max(0, cap_exp - 1) if cap_exp else 0))
         else:
             level = min(_int(level, "level", 1, cap), cap)
-            piece["level"] = level
+            board.set_field(uid, "level", level)
         piece.update(growth.piece_stats(master, piece["level"], lb_count))
         for key in ("level", "experience", "lbCount", "attack", "defense", "hp"):
-            extra.add("state.userPieceList[id=%s].%s" % (piece.get("id"), key))
-
+            extra.add("state.userPieceList[id=%s].%s" % (uid, key))
     def _op_piece_set_all_levels(self, profile, op, _force, extra):
         level = _int(op.get("level"), "level", 1, 50)
         touched = 0
@@ -4184,7 +4174,7 @@ class Editor:
         if not master:
             raise ValidationError("结晶 %s 没有官方基础数值，无法生成合法行" % (piece_id,),
                                   code="missing_growth_master")
-        rows = profile["state"].setdefault("userPieceList", [])
+        board = self.board("piece", profile)
         # 记忆结晶可以重复获取：同一 pieceId 允许多枚，每枚有独立的 id 与等级/突破。
         lb_count = _int(op.get("lbCount", 0), "lbCount", 0, 4)
         cap = growth.piece_max_level(master["rank"], lb_count)
@@ -4205,7 +4195,7 @@ class Editor:
             "archive": 0,
             "createdAt": self.stamp(),
         }
-        rows.append(row)
+        board.add(row)
         extra.add("state.userPieceList")
         return row
 
@@ -5101,82 +5091,36 @@ class Editor:
                 "challengeRows": challenge_touched}
 
     def _op_chara_delete(self, profile, op, _force, extra):
-        """删除一名魔法少女及其卡、结晶编成、精神树、属性强化与队伍引用。
+        """删除一名魔法少女。
 
-        注意：这是破坏性操作，删掉的养成进度不可恢复（除撤销）。环彩羽不允许删除。
+        本 op 只做三件事：定位、守卫、把活交给板块。
+        角色板块负责它自己的附属（卡、精神树、属性格、衣装、化身），
+        队伍引用与战力由它在内部调用对应板块——这里不出现任何队伍表字段名。
         """
         chara_row = None
         if op.get("charaId") is not None:
-            for row in profile["state"].get("userCharaList") or []:
-                if str(row.get("charaId")) == str(op.get("charaId")):
-                    chara_row = row
-                    break
+            chara_row = self.board("chara", profile).row(op.get("charaId"))
         elif op.get("userCardId") is not None:
-            for row in profile["state"].get("userCharaList") or []:
+            for row in self.board("chara", profile).all_rows():
                 if str(row.get("userCardId")) == str(op.get("userCardId")):
                     chara_row = row
                     break
         if chara_row is None:
             raise ValidationError("找不到该魔法少女", code="path_missing")
-
         chara_id = chara_row.get("charaId")
-        card_uid = chara_row.get("userCardId")
         if int(chara_id) in self.PROTECTED_CHARA_IDS:
             raise ValidationError("环彩羽是剧情起点角色，不允许删除", code="chara_protected")
 
-        state = profile["state"]
-
-        # 1) 队伍与支援编成里的引用（含装备的结晶槽）
-        for deck in state.get("userDeckList") or []:
-            changed = False
-            for index in range(1, 11):
-                if str(deck.get("userCardId%d" % index)) != str(card_uid):
-                    continue
-                deck.pop("userCardId%d" % index, None)
-                for piece_slot in range(1, 6):
-                    deck.pop("userPieceId%02d%d" % (index, piece_slot), None)
-                changed = True
-            if changed:
-                self._sync_quest_deck_leader(profile, deck, extra)
-                extra.add("state.userDeckList[deckType=%s]" % deck.get("deckType"))
-
-        # 2) 精神树节点、属性强化格
-        for table in ("userCharaEnhancementCellList", "userCharaAtbEnhancementCellList"):
-            rows = state.get(table) or []
-            kept = [row for row in rows if str(row.get("charaId")) != str(chara_id)]
-            if len(kept) != len(rows):
-                state[table] = kept
-                extra.add("state.%s" % table)
-
-        # 3) 魔女化身
-        rows = state.get("userDoppelList") or []
-        kept = [row for row in rows if str(row.get("charaId")) != str(chara_id)]
-        if len(kept) != len(rows):
-            state["userDoppelList"] = kept
-            extra.add("state.userDoppelList")
-
-        # 4) 衣装
-        rows = state.get("userLive2dList") or []
-        kept = [row for row in rows if str(row.get("charaId")) != str(chara_id)]
-        if len(kept) != len(rows):
-            state["userLive2dList"] = kept
-            extra.add("state.userLive2dList")
-
-        # 5) 先摘掉角色行，再摘卡（顺序保证中间态也能通过校验）
-        state["userCharaList"] = [row for row in (state.get("userCharaList") or [])
-                                  if row is not chara_row]
-        extra.add("state.userCharaList")
-
-        cards = state.get("userCardList") or []
-        state["userCardList"] = [row for row in cards if str(row.get("id")) != str(card_uid)]
-        extra.add("state.userCardList")
-
-        # 6) 总战力扣掉这张卡的白板（增量维护，不能重算）
-        self._sync_forces(profile, -self._card_force_sum_by_uid(card_uid, cards), extra)
-
-        return {"charaId": chara_id, "userCardId": card_uid}
-
-    @staticmethod
+        result = self.board("chara", profile).remove(
+            chara_id, protected=self.PROTECTED_CHARA_IDS)
+        for table in result.get("removed") or []:
+            extra.add("state.%s" % table)
+        if result.get("peers", {}).get("deck"):
+            extra.add("state.userDeckList")
+        if "forces" in (result.get("peers") or {}):
+            extra.add("state.userTotalForces")
+        return {"charaId": chara_id, "removed": result.get("removed"),
+                "peers": result.get("peers")}
     def _card_force_sum_by_uid(uid, cards):
         for row in cards or []:
             if str(row.get("id")) == str(uid):

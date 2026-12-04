@@ -1,17 +1,33 @@
-"""板块注册表：把各板块连起来，只负责互相引用，不含业务逻辑。"""
+"""板块注册表：只做互相注入，不含业务逻辑。
 
+板块之间只通过这里的 peers 互相调用对方方法，不直接摸对方的表。
+按依赖顺序构建：道具、状态、卡片、结晶无依赖；队伍/战力/角色互相需要。
+"""
+
+from ..store import StateStore
+from .card import CardBoard, PieceBoard
 from .chara import CharaBoard
 from .deck import DeckBoard
 from .forces import ForcesBoard
+from .item import ItemBoard
+from .progress import ProgressBoard
+from .status import StatusBoard
 
 
-def build_boards(state):
-    """按依赖顺序建板块，互相注入。"""
-    from ..store import StateStore
-
+def build_boards(state, graph=None, baseline=None, stamp=None):
+    """建全部板块。返回 {名字: 板块}。"""
     store = StateStore(state)
     boards = {}
-    boards["deck"] = DeckBoard(store, boards)
-    boards["forces"] = ForcesBoard(store, boards)
-    boards["chara"] = CharaBoard(store, boards)
+
+    # 无依赖的先建
+    boards["item"] = ItemBoard(store, stamp=stamp, peers=boards)
+    boards["status"] = StatusBoard(store, stamp=stamp, peers=boards)
+    boards["card"] = CardBoard(store, stamp=stamp, peers=boards)
+    boards["piece"] = PieceBoard(store, stamp=stamp, peers=boards)
+    boards["deck"] = DeckBoard(store, stamp=stamp, peers=boards)
+    boards["forces"] = ForcesBoard(store, stamp=stamp, peers=boards)
+    boards["chara"] = CharaBoard(store, stamp=stamp, peers=boards)
+    if graph is not None:
+        boards["progress"] = ProgressBoard(store, graph, baseline=baseline or {},
+                                           stamp=stamp, peers=boards)
     return boards
