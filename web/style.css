@@ -945,3 +945,44 @@ button.lr-map-node.bt-hidden { border-style: dotted; }
 /* ---- 标签页（活动详情内） ---- */
 .row.tabs button.mini.on { font-weight: 700; border-color: #ffd479; color: #ffd479; }
 .bt-detail { border-color: #ffd479; }
+
+
+/* ---- 分支活动剧情树节点（尺寸与 JS 里 BT_NODE_W/H 一致） ---- */
+.bt-canvas { position: relative; }
+button.bt-node {
+  position: absolute; width: 132px; height: 92px; box-sizing: border-box;
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 3px; padding: 6px 8px; border-radius: 10px; cursor: pointer;
+  border: 2px solid #4b4166; background: #1d1830; color: var(--text);
+  text-align: center; overflow: hidden;
+}
+button.bt-node .bt-node-head {
+  font-size: 11px; line-height: 1.2; font-weight: 600;
+  max-height: 26px; overflow: hidden;
+}
+button.bt-node .bt-node-body {
+  font-size: 10px; line-height: 1.2; color: var(--muted);
+  max-height: 24px; overflow: hidden;
+}
+button.bt-node .bt-node-status { font-size: 10px; color: var(--muted); }
+button.bt-node.bt-clear { border-color: #b46cff; background: #2a1f45; }
+button.bt-node.bt-clear .bt-node-status { color: #d9c2ff; }
+button.bt-node.bt-new { border-color: #63d6a0; border-style: dashed; }
+button.bt-node.bt-new .bt-node-status { color: #9fe6c4; }
+button.bt-node.bt-locked { opacity: .55; }
+button.bt-node:hover { border-color: #ffd479; }
+button.bt-node.bt-branch { border-width: 3px; }
+button.bt-node.bt-hidden { border-style: dotted; }
+/* 非 quest 依赖角标 */
+button.bt-node.bt-need-choice::before,
+button.bt-node.bt-need-item::before {
+  position: absolute; font-size: 9px; line-height: 1; padding: 1px 3px;
+  border-radius: 4px; font-weight: 700; color: #1a1410;
+}
+button.bt-node.bt-need-choice::before { content: '选'; right: 3px; top: 2px; background: #6fc3ff; }
+button.bt-node.bt-need-item::before { content: '道'; right: 3px; top: 2px; background: #ffb44d; }
+button.bt-node.bt-need-choice.bt-need-item::after {
+  content: '道'; position: absolute; right: 3px; top: 15px;
+  font-size: 9px; line-height: 1; padding: 1px 3px; border-radius: 4px;
+  font-weight: 700; color: #1a1410; background: #ffb44d;
+}

@@ -4195,36 +4195,55 @@ function renderSectionDetail() {
 
   // ---------------------------------------------------------------- 分支活动剧情树
   //
-  // 复刻主线的 lr-map 结构（章节地图用的是同一套）：绝对定位的按钮节点 +
-  // SVG 连线 + 按格子铺开的滚动容器。数据里的 pointX/pointY 就是格子坐标。
+  // 几何与走线照 libmadomagi_native.so 里 BranchFlowView 的实现（capstone 反汇编）：
+  //   drawLine(BranchFlowBase* from, BranchFlowBase* to)
+  //   先比 y：相同就画一条水平线；不同就画两段——先竖一段固定长度，再横到目标列。
+  //   方向用 BranchFlow::Direction（0..3）表达，setLine 按方向把线段拉出来。
+  //   线的实际渲染是贴图 be_connector_line(.v) 拉伸，宽度 4，两端各留 4/8 的边距。
+  //
+  // 常量（0x168e000 页里读出来的原始值）：
+  //   176 / 136   节点宽 / 两列间距
+  //   73 / -73    竖段起点偏移
+  //   88 / -88    横段偏移
+  //   53 / -53    短段长度
+  // 这里按比例缩到适合网页的尺寸，走线规则保持不变。
 
-  var BT_CELL_W = 132, BT_CELL_H = 96, BT_PAD = 24;
-  var BT_NODE_W = 150, BT_NODE_H = 94;
+  var BT_NODE_W = 132, BT_NODE_H = 92;
+  var BT_GAP_X = 34, BT_GAP_Y = 26, BT_PAD = 28;
+  var BT_STUB = 16;   // 跨行时先竖直走的一小段
 
-  function activityItemsHtml(items) {
-    if (!items || !items.length) {
-      return '<section class="panel"><h2>活动道具</h2>'
-        + '<p class="small">这个活动在数据里没有关联道具。</p></section>';
+  function btCellW() { return BT_NODE_W + BT_GAP_X; }
+  function btCellH() { return BT_NODE_H + BT_GAP_Y; }
+  function btLeft(n) { return ((n.x || 1) - 1) * btCellW() + BT_PAD; }
+  function btTop(n) { return ((n.y || 1) - 1) * btCellH() + BT_PAD; }
+
+  // 照 drawLine 的分支：同 y 走一条横线，不同 y 走「竖-横」两段。
+  function branchEdgePath(from, to) {
+    var fx = btLeft(from), fy = btTop(from);
+    var tx = btLeft(to), ty = btTop(to);
+    var fw = BT_NODE_W, fh = BT_NODE_H;
+
+    if (fy === ty) {
+      // 同一行：从右侧出去，进目标左侧（反向则对调）
+      if (tx > fx) {
+        var y = fy + fh / 2;
+        return 'M' + (fx + fw) + ' ' + y + 'L' + tx + ' ' + y;
+      }
+      var y2 = fy + fh / 2;
+      return 'M' + fx + ' ' + y2 + 'L' + (tx + fw) + ' ' + y2;
     }
-    var html = '<section class="panel"><h2>活动道具 <span class="tag">'
-      + items.length + ' 种</span></h2>'
-      + '<p class="small">改数量即时生效。活动道具通常是兑换券、奖章、钥匙与角色碎片——'
-      + '它们既是活动门票，也是兑换素材。</p>'
-      + '<table class="miniTable"><thead><tr><th>道具</th><th>分类</th>'
-      + '<th>说明</th><th>当前持有</th></tr></thead><tbody>';
-    items.forEach(function (item) {
-      var icon = item.icon
-        ? '<img class="itemIcon" src="' + esc(item.icon) + '" alt="">'
-        : '<span class="itemIcon itemIconNone" title="游戏数据里没有这张图"></span>';
-      html += '<tr><td><div class="itemCell">' + icon
-        + '<span>' + esc(item.name || item.itemId) + '</span></div></td>'
-        + '<td class="small">' + esc(item.family || '—') + '</td>'
-        + '<td class="small">' + esc(item.desc || '—') + '</td>'
-        + '<td><input class="num" type="number" min="0" data-ai-item="'
-        + esc(item.itemId) + '" value="' + esc(item.have) + '">'
-        + ' <span class="small">' + esc(item.unit || '') + '</span></td></tr>';
-    });
-    return html + '</tbody></table></section>';
+
+    // 不同行：先从底边（或顶边）垂直出一小段，再横向，再进目标。
+    var down = ty > fy;
+    var startY = down ? fy + fh : fy;
+    var stubY = down ? startY + BT_STUB : startY - BT_STUB;
+    var midX = fx + fw / 2;
+    var targetX = tx + fw / 2;
+    var endY = down ? ty : ty + fh;
+    return 'M' + midX + ' ' + startY
+      + 'L' + midX + ' ' + stubY
+      + 'L' + targetX + ' ' + stubY
+      + 'L' + targetX + ' ' + endY;
   }
 
   function branchTreeHtml(branch) {
@@ -4234,32 +4253,32 @@ function renderSectionDetail() {
 
     var byPoint = {};
     nodes.forEach(function (n) { if (n.pointId != null) { byPoint[n.pointId] = n; } });
-    function px(n) { return ((n.x || 1) - 1) * BT_CELL_W + BT_PAD; }
-    function py(n) { return ((n.y || 1) - 1) * BT_CELL_H + BT_PAD; }
 
     var maxX = 0, maxY = 0;
     nodes.forEach(function (n) {
-      maxX = Math.max(maxX, px(n) + BT_NODE_W);
-      maxY = Math.max(maxY, py(n) + BT_NODE_H);
+      maxX = Math.max(maxX, btLeft(n) + BT_NODE_W);
+      maxY = Math.max(maxY, btTop(n) + BT_NODE_H);
     });
+    maxX += BT_PAD;
+    maxY += BT_PAD;
 
     var edges = '';
     nodes.forEach(function (n) {
       (n.connects || []).forEach(function (targetId) {
-        var target = byPoint[targetId];
-        if (!target) { return; }
-        edges += '<line x1="' + (px(n) + BT_NODE_W / 2) + '" y1="' + (py(n) + BT_NODE_H / 2)
-          + '" x2="' + (px(target) + BT_NODE_W / 2) + '" y2="' + (py(target) + BT_NODE_H / 2) + '"'
-          + (n.cleared ? ' class="on"' : '') + '/>';
+        var to = byPoint[targetId];
+        if (!to) { return; }
+        edges += '<path d="' + branchEdgePath(n, to) + '"'
+          + (n.cleared && to.cleared ? ' class="on"' : '')
+          + ' fill="none" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>';
       });
     });
 
-    var html = '<div class="lr-map-scroll"><div class="lr-map-canvas" style="width:'
+    var html = '<div class="lr-map-scroll"><div class="lr-map-canvas bt-canvas" style="width:'
       + maxX + 'px;height:' + maxY + 'px">'
       + '<svg class="lr-map-edges" width="' + maxX + '" height="' + maxY + '">' + edges + '</svg>';
 
     nodes.forEach(function (n) {
-      var cls = 'lr-map-node' + (n.cleared ? ' lr-clear' : (n.open ? ' lr-new' : ' lr-locked'));
+      var cls = 'bt-node' + (n.cleared ? ' bt-clear' : (n.open ? ' bt-new' : ' bt-locked'));
       var kinds = {};
       (n.requirements || []).forEach(function (r) { kinds[r.kind] = true; });
       if (kinds.alternative) { cls += ' bt-need-choice'; }
@@ -4268,10 +4287,12 @@ function renderSectionDetail() {
       if (n.hidden) { cls += ' bt-hidden'; }
       var status = n.cleared ? '已通关' : (n.open ? '可打' : '未解锁');
       html += '<button type="button" class="' + cls + '" data-bt-node="' + esc(n.questBattleId)
-        + '" style="left:' + px(n) + 'px;top:' + py(n) + 'px" title="'
+        + '" style="left:' + btLeft(n) + 'px;top:' + btTop(n) + 'px" title="'
         + esc(branchNodeTitle(n)) + '">'
-        + '<span class="lr-node-label">' + esc((n.storyTitle || n.title || ('#' + n.questBattleId))) + '</span>'
-        + '<span class="lr-node-status">' + esc(status) + '</span></button>';
+        + '<span class="bt-node-head">' + esc(n.storyTitle || ('#' + n.questBattleId)) + '</span>'
+        + '<span class="bt-node-body">' + esc(n.title || '') + '</span>'
+        + '<span class="bt-node-status">' + esc(status) + '</span>'
+        + '</button>';
     });
     html += '</div></div>';
     html += '<div class="branchLegend small">'
