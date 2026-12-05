@@ -4160,19 +4160,6 @@ function renderSectionDetail() {
     numberOfEventArenaMissionConsecutiveWins: '活动竞技场连胜'
   };
 
-  function eventSectionRow(key, s) {
-    return '<tr class="' + (s.cleared ? 'doneRow' : '') + '">'
-      + '<td><div>' + esc(s.label) + '</div>'
-      + '<div class="small">' + esc(s.sectionId) + (s.note ? ' · ' + esc(s.note) : '') + '</div></td>'
-      + '<td>' + (s.cleared ? '<span class="tag ok">已通关</span>' : '<span class="tag">未通关</span>') + '</td>'
-      + '<td>' + (s.present
-        ? (s.canPlay ? '可挑战' : '未解锁')
-        : '<span class="small">存档无记录</span>') + '</td>'
-      + '<td><button class="mini" data-ev-sec="' + s.sectionId + '" data-ev-sec-key="' + esc(key) + '"'
-      + ' data-ev-sec-to="' + (s.cleared ? '0' : '1') + '">'
-      + (s.cleared ? '标记未通' : '标记通关') + '</button></td></tr>';
-  }
-
   function eventQuestRow(key, q) {
     var missions = q.missions || [];
     var missionHtml = missions.map(function (m, index) {
@@ -4684,7 +4671,14 @@ function renderSectionDetail() {
         + '<span class="small">' + (sec.group ? esc(sec.group) + ' · ' : '')
         + '关卡 ' + doneCount + '/' + rows.length
         + (sec.cleared ? ' · 小节已通' : '')
-        + '</span></summary><div class="treeBody">'
+        + '</span>'
+        + (sec.sectionId != null
+          ? ' <button class="mini" data-ev-sec="' + sec.sectionId
+            + '" data-ev-sec-key="' + esc(key) + '" data-ev-sec-to="'
+            + (sec.cleared ? '0' : '1') + '">'
+            + (sec.cleared ? '本段清空' : '本段全通') + '</button>'
+          : '')
+        + '</summary><div class="treeBody">'
         + eventQuestTable(key, rows) + '</div></details>';
     });
     return html + '</section>';
@@ -4696,39 +4690,6 @@ function renderSectionDetail() {
       + '<th>通关次数</th><th>首通奖励</th><th>任务条件</th><th>操作</th></tr></thead><tbody>'
       + quests.map(function (q) { return eventQuestRow(key, q); }).join('')
       + '</tbody></table>';
-  }
-
-  function eventGroupPanel(key, group, index) {
-    var secDone = group.sections.filter(function (x) { return x.cleared; }).length;
-    var qDone = group.quests.filter(function (x) { return x.cleared; }).length;
-    var html = '<details class="tree" data-key="evg|' + esc(key) + '|' + esc(group.label) + '"'
-      + ((S.open['evg|' + key + '|' + group.label] !== false) ? ' open' : '') + '>'
-      + '<summary><b>' + esc(group.label) + '</b>'
-      + (group.note ? ' <span class="small">' + esc(group.note) + '</span>' : '')
-      + '<span class="spacer"></span>'
-      + (group.sections.length ? '<span class="small">剧情 ' + secDone + '/' + group.sections.length + '</span>' : '')
-      + (group.quests.length ? '<span class="small">战斗 ' + qDone + '/' + group.quests.length + '</span>' : '')
-      + '<button class="mini" data-ev-group="' + esc(group.label) + '" data-ev-group-key="' + esc(key) + '"'
-      + ' data-ev-group-to="1">本组通关</button>'
-      + '<button class="mini" data-ev-group="' + esc(group.label) + '" data-ev-group-key="' + esc(key) + '"'
-      + ' data-ev-group-to="0">本组重置</button>'
-      + '</summary><div class="treeBody">';
-    if (group.sections.length) {
-      html += '<table class="miniTable"><thead><tr><th>剧情小节</th><th>状态</th>'
-        + '<th>可玩</th><th>操作</th></tr></thead><tbody>'
-        + group.sections.map(function (s) { return eventSectionRow(key, s); }).join('')
-        + '</tbody></table>';
-    }
-    if (group.quests.length) {
-      html += '<table class="miniTable"><thead><tr><th>战斗</th><th>状态</th><th>通关次数</th>'
-        + '<th>首通奖励</th><th>任务条件</th><th>操作</th></tr></thead><tbody>'
-        + group.quests.map(function (q) { return eventQuestRow(key, q); }).join('')
-        + '</tbody></table>';
-    }
-    if (!group.sections.length && !group.quests.length) {
-      html += '<p class="small">这一组没有独立的小节或战斗。</p>';
-    }
-    return html + '</div></details>';
   }
 
   function renderEventDetail() {
@@ -4770,9 +4731,6 @@ function renderSectionDetail() {
       }
       if (d.activityItems && d.activityItems.length) {
         evTabs.push({ id: 'items', label: '活动道具 (' + d.activityItems.length + ')' });
-      }
-      if (d.groups.length) {
-        evTabs.push({ id: 'groups', label: '分组 (' + d.groups.length + ')' });
       }
       // 分支活动的关卡与剧情只在剧情树里改——树上有解锁门控，
       // 单独开一张表就等于绕开门控。非分支活动才需要关卡列表。
@@ -4856,29 +4814,9 @@ function renderSectionDetail() {
         html += activityItemsHtml(d.activityItems);
       }
 
-      // ---- 分组
-      if (evTab === 'groups' && d.groups.length) {
-        html += '<section class="panel"><h2>按游戏内分组 <span class="tag">'
-          + d.groups.length + ' 组</span></h2>'
-          + '<p class="small">分组名取自游戏数据（每日塔按副本类型、集团战按难度档、'
-          + '分支活动按分部、魔女战按关卡类型），顺序与游戏内一致。</p>'
-          + d.groups.map(function (g, index) { return eventGroupPanel(d.key, g, index); }).join('')
-          + '</section>';
-      }
-
       // ---- 关卡与剧情（同一条链路：小节=容器，关卡=进度；一起调）
       if (evTab === 'quests' && !d.branch) {
         html += eventQuestSectionHtml(d.key, d.sections, d.quests);
-      }
-
-      // ---- 未归类战斗
-      if (evTab === 'groups' && d.ungrouped.length) {
-        html += '<section class="panel"><h2>未归类战斗 <span class="small">'
-          + d.ungrouped.length + '</span></h2>'
-          + '<table class="miniTable"><thead><tr><th>战斗</th><th>状态</th><th>通关次数</th>'
-          + '<th>首通奖励</th><th>任务条件</th><th>操作</th></tr></thead><tbody>'
-          + d.ungrouped.map(function (q) { return eventQuestRow(d.key, q); }).join('')
-          + '</tbody></table></section>';
       }
 
       // 竞技场：字段横跨 userArenaBattle 与 gameUser，两处都读，这里直接可改
