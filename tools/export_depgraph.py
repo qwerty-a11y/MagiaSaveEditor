@@ -35,10 +35,16 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from parse_compact_catalog import CompactCatalog, as_int  # noqa: E402
+from branch_data import build_branch_section  # noqa: E402
 
 DEFAULT_CATALOG = os.path.join(os.path.dirname(ROOT), "_re", "catalog_full.json")
 DEFAULT_SOURCE = os.path.join(os.path.dirname(ROOT),
                               "MAGIA-1.6.7-b1713001047-current-source-76f6d5d8.zip")
+# 已解包的客户端资源：分支活动的选项文本只在剧情脚本里有。
+# 不要去读 App.zip——那个是旧包，而且 19GB 每次解压太慢。
+DEFAULT_SCENARIOS = os.path.join(
+    os.path.dirname(ROOT), "io.kamihama.totentanz", "files", "madomagi",
+    "resource", "scenario", "json", "adv")
 
 # 活动族的数据不在 MCATBIN1 顶层，而是在源码包的 offline/data/ 下。
 # 这些文件由游戏侧 build-runtime.js 合并成 catalog 的顶层键。
@@ -107,7 +113,7 @@ def apply_runtime_patches(root):
     return root
 
 
-def build(root, activity_data=None):
+def build(root, activity_data=None, scenario_dir=None):
     activity_data = activity_data or {}
     tables = root.get("tables") or {}
     battle = root.get("battle") or {}
@@ -818,11 +824,21 @@ def build(root, activity_data=None):
     for node in chapters.values():
         edges += len(node["unlocks"]["chapters"])
 
+    # --------------------------------------------------------- 分支活动剧情树
+    branch = build_branch_section(root, scenario_dir, id_of)
+    # point 与 section 的对应：一个 point 就是一场战斗，战斗属于某个小节
+    for event in branch.values():
+        for quest_id, point in event["points"].items():
+            node = quests.get(str(quest_id)) or {}
+            point["sectionId"] = node.get("sectionId")
+            point["questType"] = node.get("type")
+
     return {
         "formatVersion": 2,
         "source": ["tables", "battle.sectionRules", "battle.characterStories",
                    "battle.costumeStories", "battle.doppelTrials", "sideStory",
-                   "newAccount", "puellaHistoria", "offline/data/*"],
+                   "newAccount", "puellaHistoria", "offline/data/*",
+                   "scenario/json/adv/*（分支选项文本）"],
         "counts": {
             "chapters": len(chapters),
             "sections": len(sections),
@@ -837,10 +853,13 @@ def build(root, activity_data=None):
             "seedChapters": len(seed_chapters),
             "seedSections": len(seed_sections),
             "derivedChapterSections": len(derived_chapters),
+            "branchEvents": len(branch),
+            "branchPoints": sum(len(e["points"]) for e in branch.values()),
         },
         "chapters": chapters,
         "sections": sections,
         "quests": quests,
+        "branch": branch,
     }
 
 
@@ -992,7 +1011,8 @@ def main(argv=None):
     catalog_path = argv[1] if len(argv) > 1 else DEFAULT_CATALOG
     root = apply_runtime_patches(CompactCatalog(open(catalog_path, "rb").read()).root_value())
     source_path = argv[2] if len(argv) > 2 else DEFAULT_SOURCE
-    graph = build(root, load_activity(source_path))
+    scenario_dir = argv[3] if len(argv) > 3 else DEFAULT_SCENARIOS
+    graph = build(root, load_activity(source_path), scenario_dir)
     problems = validate(graph)
     if problems:
         for line in problems[:40]:
@@ -1011,6 +1031,8 @@ def main(argv=None):
     print("  种子章=%d 种子节=%d 编码推导节=%d 字节=%d" % (
         counts["seedChapters"], counts["seedSections"],
         counts["derivedChapterSections"], os.path.getsize(out_path)))
+    print("  分支活动=%d 剧情树节点=%d" % (
+        counts.get("branchEvents", 0), counts.get("branchPoints", 0)))
     return 0
 
 
