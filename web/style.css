@@ -351,6 +351,9 @@ tr.doneRow td { background: rgba(180, 108, 255, .07); }
 
 /* ---- 选项卡 ---- */
 .subtabs { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 14px; }
+/* 战斗分组（普通 / 挑战 / 其他）：贴着下面的表格，留一点间距 */
+.row.tabs { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 10px; }
+.row.tabs button.mini.on { font-weight: 600; }
 .subtab {
   padding: 6px 12px; border-radius: 8px; border: 1px solid var(--line);
   background: var(--bg-2); color: var(--muted); font-size: 12.5px;

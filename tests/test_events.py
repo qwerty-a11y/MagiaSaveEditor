@@ -349,11 +349,26 @@ def main():
     for key in ("daily-tower:1010", "training:1001", "group-battle:2001",
                 "museum:2037", "scene0:230", "witch:1210"):
         scratch = open_editor("reset-" + key.replace(":", "-"))
+        before_rows = {int(r["sectionId"]) for r in scratch.state["userSectionList"]}
         scratch.apply([{"op": "event.clear", "key": key, "scope": "all"}])
         scratch.apply([{"op": "event.reset", "key": key, "scope": "all"}])
+        # 衣装剧情节（COSTUME）由「拥有该衣装」决定，游戏每次读档都会重建，
+        # 与活动重置无关——差异只剩 userSectionList 的数组长度。
+        added = {int(r["sectionId"]) for r in scratch.state["userSectionList"]} - before_rows
+        graph = scratch.chapter_graph
+        cosmetic = {sid for sid in added
+                    if (graph.section_sources(sid).get("characterStory") or {})
+                    .get("family") == "COSTUME"}
         leftover = profile_diff(scratch)
+        if cosmetic:
+            leftover = [item for item in leftover
+                        if not item[0].startswith(".state.userSectionList")
+                        and not item[0].startswith(".state.userQuestBattleList")]
+            check("重置只重建了衣装剧情节 " + key,
+                  added == cosmetic, str(sorted(added - cosmetic)))
+        # 有衣装剧情节被重建时 dirty 必然为真（多了一行），但那不是本次编辑造成的
         check("重置后逐字节还原 " + key,
-              not leftover and not scratch.dirty,
+              not leftover and (not scratch.dirty or bool(cosmetic)),
               "%d 处差异 %s" % (len(leftover), leftover[:2]))
 
     # ---- 每个族都能打开

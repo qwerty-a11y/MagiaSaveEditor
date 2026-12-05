@@ -4,6 +4,7 @@
 
   var S = { status: null, tab: 'overview', page: {}, busy: false, piecePicker: null, charaSel: null, charaPanel: null,
     spiritSel: null, pieceSel: null, deckSel: null, chapterMap: null, sectionSel: null,
+    questTab: 'normal',
     pieceFilter: { rank: '', type: '', limit: '', charaId: '', sort: '', order: 'desc', keyword: '' },
     itemsNav: { family: null, group: null }, open: {} };
 
@@ -4014,35 +4015,66 @@ function renderSectionDetail() {
         + '<button class="mini" data-section-clear>整话通关</button>'
         + '<button class="mini" data-section-reset>整话回退</button>'
         + '</div></section>';
-      if (!(d.quests || []).length) {
+      var quests = d.quests || [];
+      var normal = quests.filter(function (q) { return !q.challenge && (q.questBattleType || 'NORMAL') === 'NORMAL'; });
+      var hard = quests.filter(function (q) { return q.challenge; });
+      var other = quests.filter(function (q) {
+        var t = q.questBattleType || 'NORMAL';
+        return t !== 'NORMAL' && t !== 'HARD';
+      });
+      if (!quests.length) {
         html += '<section class="panel"><h2>剧情</h2>'
           + '<p class="small">这一节是纯剧情，没有战斗关卡；「通关」只写小节自身的 cleared。</p></section>';
       } else {
-        html += '<section class="panel"><h2>战斗（' + esc(d.quests.length) + '）</h2>'
-          + '<table><thead><tr><th>关卡</th><th>通关</th><th>星级</th><th>操作</th></tr></thead><tbody>';
-      (d.quests || []).forEach(function (quest) {
-        var stars = (quest.missions || []).map(function (status, index) {
-          return '<button class="mini star' + (status === 'CLEARED' ? ' on' : '') + '"'
-            + ' data-mission="' + esc(quest.questBattleId) + '" data-index="' + (index + 1) + '"'
-            + ' data-on="' + (status === 'CLEARED' ? '1' : '0') + '" title="'
-            + esc(status || '') + '">★</button>';
-        }).join('');
-        html += '<tr><td class="num">' + esc(quest.questBattleId) + '</td><td>'
-          + (quest.cleared ? '<span class="tag ok">已通关</span>' : '<span class="tag">未通关</span>')
-          + '</td><td>' + stars + '</td><td>'
-          + '<button class="mini" data-quest-toggle="' + esc(quest.questBattleId) + '" data-on="'
-          + (quest.cleared ? '1' : '0') + '">' + (quest.cleared ? '回退' : '通关') + '</button>'
-          + '</td></tr>';
-      });
-        html += '</tbody></table><p class="small">整话通关会把这一节的所有任务置为已通关且三星；'
-          + '星级对应 missionStatus1..3。</p></section>';
+        var tabs = [{ key: 'normal', label: '普通关卡', rows: normal }];
+        if (hard.length) { tabs.push({ key: 'hard', label: '挑战关卡', rows: hard }); }
+        if (other.length) { tabs.push({ key: 'other', label: '其他', rows: other }); }
+        var active = S.questTab === 'hard' && hard.length ? 'hard'
+          : (S.questTab === 'other' && other.length ? 'other' : 'normal');
+        var activeRows = (tabs.filter(function (t) { return t.key === active; })[0] || tabs[0]).rows;
+        html += '<section class="panel"><h2>战斗（' + esc(quests.length) + '）</h2>'
+          + '<div class="row tabs">' + tabs.map(function (t) {
+            var done = t.rows.filter(function (q) { return q.cleared; }).length;
+            return '<button class="mini' + (t.key === active ? ' on' : '') + '"'
+              + ' data-quest-tab="' + esc(t.key) + '">' + esc(t.label)
+              + ' <span class="small">' + done + '/' + t.rows.length + '</span></button>';
+          }).join('') + '</div>'
+          + '<table><thead><tr><th>关卡</th><th>类型</th><th>通关</th><th>星级</th><th>操作</th></tr></thead><tbody>';
+        activeRows.forEach(function (quest) {
+          var stars = (quest.missions || []).map(function (status, index) {
+            return '<button class="mini star' + (status === 'CLEARED' ? ' on' : '') + '"'
+              + ' data-mission="' + esc(quest.questBattleId) + '" data-index="' + (index + 1) + '"'
+              + ' data-on="' + (status === 'CLEARED' ? '1' : '0') + '" title="'
+              + esc(status || '') + '">★</button>';
+          }).join('');
+          var kind = quest.challenge ? '挑战' : (quest.questBattleType || '普通');
+          html += '<tr><td class="num">' + esc(quest.questBattleId) + '</td>'
+            + '<td class="small">' + esc(kind)
+            + (quest.required ? '' : ' <span class="small">不计通关</span>') + '</td><td>'
+            + (quest.cleared ? '<span class="tag ok">已通关</span>' : '<span class="tag">未通关</span>')
+            + '</td><td>' + stars + '</td><td>'
+            + '<button class="mini" data-quest-toggle="' + esc(quest.questBattleId) + '" data-on="'
+            + (quest.cleared ? '1' : '0') + '">' + (quest.cleared ? '回退' : '通关') + '</button>'
+            + '</td></tr>';
+        });
+        html += '</tbody></table><p class="small">'
+          + '普通关卡决定这一节的通关；挑战关卡（HARD）是同一关的高难版本，'
+          + '单独记录、不参与小节通关判定。点单个战斗的「通关」会自动补三星。'
+          + '</p></section>';
       }
       $('main').innerHTML = html;
 
+      $('main').querySelectorAll('[data-quest-tab]').forEach(function (button) {
+        button.addEventListener('click', function () {
+          S.questTab = button.getAttribute('data-quest-tab');
+          render();
+        });
+      });
       var back = $('main').querySelector('[data-section-back]');
       if (back) {
         back.addEventListener('click', function () {
           S.sectionSel = null;
+          S.questTab = 'normal';
           render();
         });
       }

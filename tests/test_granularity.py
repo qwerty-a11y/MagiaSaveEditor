@@ -76,13 +76,16 @@ def main():
     ids = [int(x) for x in meta[str(target)].get("sections") or []]
     present = {int(r["sectionId"]) for r in by_section.state["userSectionList"]}
     for sid in ids:
-        if sid in present:
-            by_section.apply([{"op": "section.set", "sectionId": sid, "cleared": True}])
-        else:
-            # 存档没这行时，按节入口也支持补行，走 section.ensure 再置通
-            by_section.apply([{"op": "section.ensure", "sectionId": sid}])
-            by_section.apply([{"op": "section.set", "sectionId": sid, "cleared": True,
-                               "canPlay": True}])
+        # sync 可能已经按依赖图补出了行，所以每次都重新读当前状态。
+        # canPlay 不再接受写入——它由 sync 按依赖图推导。
+        if sid not in present:
+            try:
+                by_section.apply([{"op": "section.ensure", "sectionId": sid}])
+            except ValidationError as exc:
+                if exc.code != "already_present":
+                    raise
+        by_section.apply([{"op": "section.set", "sectionId": sid, "cleared": True}])
+        present = {int(r["sectionId"]) for r in by_section.state["userSectionList"]}
     section_result = chapter_state(by_section, target)
     check("按节逐条通关后章节自动已通",
           section_result[0] is True and section_result[1] == section_result[2],
@@ -140,7 +143,7 @@ def main():
     second = board.sync()
     check("sync 首次有效果", isinstance(first, dict), str(first))
     check("sync 幂等（第二次无改动）",
-          second.get("chapters") == 0 and second.get("entrances") == 0,
+          all(second.get(key) == 0 for key in ("chain", "removed", "chapters", "dropped")),
           str(second))
 
     print()

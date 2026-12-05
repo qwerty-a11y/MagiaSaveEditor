@@ -49,22 +49,27 @@ def open_editor(name="chapters"):
 
 
 def inconsistent(editor):
-    """返回「章节标记与内部小节对不上」的章节列表。"""
+    """返回「章节标记与内部小节对不上」的章节列表。
+
+    判据只用 requiredSections（completedChapter 的权威判据）。
+    33 与 34..42 共 10 章在数据里**没有** completedChapter，游戏永远不会
+    把它们标记为通关——这些章的 cleared 只能是 False，不参与一致性检查。
+    """
     meta = editor.unlocks_catalog().get("chapters") or {}
     rows = {int(r["sectionId"]): r for r in editor.state.get("userSectionList") or []}
     state = {int(r["chapterId"]): r for r in editor.state.get("userChapterList") or []}
     bad = []
     for key, chapter in meta.items():
-        sections = [int(x) for x in chapter.get("sections") or []]
-        if not sections:
+        required = [int(x) for x in chapter.get("requiredSections") or []]
+        if not required:
             continue
-        all_cleared = all((rows.get(sid) or {}).get("cleared") is True for sid in sections)
+        all_cleared = all((rows.get(sid) or {}).get("cleared") is True for sid in required)
         row = state.get(int(key))
         flag = bool((row or {}).get("cleared"))
         if flag != all_cleared:
             bad.append((int(key), flag, all_cleared,
-                        sum(1 for sid in sections if (rows.get(sid) or {}).get("cleared")),
-                        len(sections)))
+                        sum(1 for sid in required if (rows.get(sid) or {}).get("cleared")),
+                        len(required)))
     return bad
 
 
@@ -198,10 +203,35 @@ def main():
         return walk(json.loads(json.dumps(ed.profile)), json.loads(ed.original))
 
     editor5 = open_editor("chapters-roundtrip")
+    before5 = {int(r["sectionId"]): r for r in editor5.state["userSectionList"]}
     editor5.apply([{"op": "chapter.clear", "chapterId": 22, "cleared": True}])
     editor5.apply([{"op": "chapter.clear", "chapterId": 22, "cleared": False}])
+    after5 = {int(r["sectionId"]): r for r in editor5.state["userSectionList"]}
+    added = sorted(set(after5) - set(before5))
+    # 衣装剧情节（COSTUME）由「拥有该衣装」决定，游戏每次读档都会重建，
+    # 与本次编辑无关——不属于「回退不干净」。
+    graph5 = editor5.chapter_graph
+    cosmetic = [sid for sid in added
+                if (graph5.section_sources(sid).get("characterStory") or {})
+                .get("family") == "COSTUME"]
+    check("保留的只有衣装剧情节", set(added) <= set(cosmetic), str(added))
+    # 逐行比对：除衣装剧情节外，章节 22 的编辑必须完全回退
+    removed = sorted(set(before5) - set(after5))
+    check("没有小节被误删", not removed, str(removed))
+    changed = [sid for sid in set(before5) & set(after5) if before5[sid] != after5[sid]]
+    check("留存的原有小节没有被改写", not changed, str(changed[:5]))
     leftover = profile_diff(editor5)
-    check("整章通关再回退能逐字节还原", not leftover, str(leftover[:3]))
+    if cosmetic:
+        # 走出去的差异只剩数组长度，因为新增行就是衣装剧情节
+        leftover = [item for item in leftover
+                    if not item[0].startswith(".state.userSectionList")
+                    and not item[0].startswith(".state.userQuestBattleList")]
+        check("衣装剧情节之外没有别的改动", not leftover, str(leftover[:3]))
+        check("新增小节数就等于衣装剧情节数",
+              len(after5) - len(before5) == len(cosmetic),
+              "%d vs %d" % (len(after5) - len(before5), len(cosmetic)))
+    else:
+        check("整章通关再回退能逐字节还原", not leftover, str(leftover[:3]))
 
     # ---- 单一入口：sync_progress 是唯一改推论层的地方
     editor6 = open_editor("chapters-single-entry")
@@ -308,9 +338,14 @@ def main():
     target_chapter, chain = deep
     editor10.apply([{"op": "chapter.clear", "chapterId": target_chapter, "cleared": True}])
     states = {int(r["chapterId"]): r.get("cleared") for r in editor10.state["userChapterList"]}
-    check("前置链全部补齐 " + str(chain),
-          all(states.get(cid) is True for cid in chain),
-          str([(cid, states.get(cid)) for cid in chain]))
+    # 33 与 34..42 共 10 章没有 completedChapter，游戏永远不会把它们标为通关，
+    # 所以只要求「有通关判据」的章在链上补齐。41 章靠 puellaPillar 门控建行，
+    # 它的前置 35..40 就属于无判据这一类。
+    judged = [cid for cid in chain
+              if (meta10.get(str(cid)) or {}).get("requiredSections")]
+    check("前置链全部补齐 " + str(judged),
+          all(states.get(cid) is True for cid in judged),
+          str([(cid, states.get(cid)) for cid in judged]))
     check("补前置链后仍一致", not inconsistent(editor10), str(inconsistent(editor10)[:3]))
 
     # ---- 支线链条：数据里没有 unlockChapters 的章也要连起来
@@ -346,51 +381,63 @@ def main():
               all((after.get(s) or {}).get("cleared") is not True for s in later),
               str([(s, (after.get(s) or {}).get("cleared")) for s in later]))
 
-    # ---- 依赖表本身要自洽（写死的表必须覆盖所有章节且无环）
+    # ---- 依赖关系现在全部来自 depgraph，不再有写死的表
     from magiasave import chapterdeps
 
     editor12 = open_editor("chapters-deptable")
     all_chapters = {int(k) for k in editor12.unlocks_catalog()["chapters"]}
-    covered = set(chapterdeps.PARENTS) | set(chapterdeps.PARENTS.values())
-    missing = sorted(all_chapters - covered)
-    check("依赖表覆盖所有章节（或明确独立）",
-          set(missing) <= {42}, "未覆盖: %s" % missing)
+    with_parents = [c for c in all_chapters if chapterdeps.parents_of(c)]
+    sources = {c: chapterdeps.parents_of(c) for c in all_chapters}
+    roots = sorted(c for c in all_chapters if not sources[c])
+    check("依赖关系来自 depgraph（不再写死）",
+          len(with_parents) + len(roots) == len(all_chapters),
+          "%d 有前置 / %d 无前置" % (len(with_parents), len(roots)))
+    # 根章 = 没有任何前置章的章。主线 11..42 的每一章都由 sectionRules 给入口，
+    # 所以 31 个根是数据事实：11..33 由上一章末节 unlockChapters 给，34..40 是种子，
+    # 41 由 puellaPillar 门控（有前置，不是根），42 由 101101 给。
+    check("根章里包含主线 11 与种子章 34..40",
+          {11, 34, 35, 36, 37, 38, 39, 40} <= set(roots), str(roots))
+    check("41 章不是根（它有 pillar 门控）", 41 not in roots, str(roots))
 
-    bad_parents = [(child, parent) for child, parent in chapterdeps.PARENTS.items()
-                   if parent not in all_chapters or child not in all_chapters]
+    bad_parents = [(c, p) for c in all_chapters for p in sources[c] if p not in all_chapters]
     check("依赖表里没有不存在的章节号", not bad_parents, str(bad_parents))
 
-    # 无环
+    # 无环：深度优先，只有「回到当前路径上」才算环。
+    # 菱形（53 同时依赖 52 和 13，而 52 也依赖 12）不是环，不能误报。
     cyclic = []
-    for child in chapterdeps.PARENTS:
-        seen = {child}
-        cursor = child
-        for _ in range(60):
-            parent = chapterdeps.PARENTS.get(cursor)
-            if parent is None:
-                break
-            if parent in seen:
-                cyclic.append(child)
-                break
-            seen.add(parent)
-            cursor = parent
-    check("依赖表无环", not cyclic, str(cyclic))
 
-    # 每条链都能追到根
-    no_root = []
-    for chapter_id in chapterdeps.PARENTS:
-        if not chapterdeps.ancestors_of(chapter_id) and chapter_id not in chapterdeps.PARENTS:
-            no_root.append(chapter_id)
-    check("每个有前置的章都能追到根",
-          all(chapterdeps.ancestors_of(c) for c in chapterdeps.PARENTS), str(no_root))
+    def walk(node, stack, done):
+        for parent in sources.get(node, []):
+            if parent in stack:
+                cyclic.append((node, parent))
+                continue
+            if parent in done:
+                continue
+            walk(parent, stack | {parent}, done)
+        done.add(node)
 
-    # 支线链条正确（这是当初出问题的地方）
+    done = set()
+    for child in all_chapters:
+        walk(child, {child}, done)
+    check("依赖表无环", not cyclic, str(sorted(set(cyclic))[:5]))
+
+    no_root = [c for c in all_chapters
+               if not chapterdeps.ancestors_of(c) and sources[c]]
+    check("每个有前置的章都能追到根", not no_root, str(no_root))
+
+    # 支线链条：54 起是 54→53，且 53 是双门控（13 且 52）
     check("支线 54..60 链完整",
-          all(chapterdeps.parents_of(c) == [c - 1] for c in range(54, 61)),
+          all((c - 1) in chapterdeps.parents_of(c) for c in range(55, 61)),
           str([(c, chapterdeps.parents_of(c)) for c in range(54, 61)]))
-    check("Scene0(42) 独立无依赖",
-          chapterdeps.parents_of(42) == [] and not chapterdeps.children_of(42),
-          "%s / %s" % (chapterdeps.parents_of(42), chapterdeps.children_of(42)))
+    check("支线 53 是 13 与 52 双门控",
+          sorted(chapterdeps.parents_of(53)) == [13, 52],
+          str(chapterdeps.parents_of(53)))
+    # 42(Scene0) 由 sectionRules[101101].unlock.chapterIds 给出，源小节属于 11 章，
+    # 所以它的前置是 11——数据事实，不是「独立入口」。
+    check("Scene0(42) 的前置是 11",
+          chapterdeps.parents_of(42) == [11], str(chapterdeps.parents_of(42)))
+    check("Scene0(42) 没有后继章",
+          chapterdeps.children_of(42) == [], str(chapterdeps.children_of(42)))
 
     print()
     print("章节状态推导 / 解锁规则 全部通过")

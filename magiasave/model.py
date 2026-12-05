@@ -87,7 +87,10 @@ _ALLOWED_PATTERNS = [
     # 这些行是规则的产物而不是玩家乱写，所以整行可增删。
     r"^state\.userSectionList$",
     r"^state\.userQuestBattleList$",
-    r"^state\.userSectionList\[\d+\]\.(sectionId|userId|createdAt|canPlay|cleared|clearedAt)$",
+    # canPlay 单独整行放行：推导过程要写它，而推导与外部写入走同一条 diff 通道，
+    # 只能靠这条区分（外部写入已经在 _op_* 里被 canplay_derived 拒绝）。
+    r"^state\.userSectionList\[\d+\]\.canPlay$",
+    r"^state\.userSectionList\[\d+\]\.(sectionId|userId|createdAt|cleared|clearedAt)$",
     r"^state\.userQuestBattleList\[\d+\]\.(questBattleId|userId|createdAt|cleared|clearCount|rewardDone|maxDamage|firstClearedAt|lastClearedAt|missionStatus1|missionStatus2|missionStatus3)$",
     r"^state\.userChapterList(\[\d+\]\.(chapterId|cleared|canPlay|clearedAt|userId|createdAt))?$",
     r"^state\.userChapterList$",
@@ -352,6 +355,9 @@ class Editor:
     def sync_progress(self, profile, stamp=None, keep_transient=False):
         """把事实推导成推论。四条编辑路径共用这一个实现。"""
         board = self.progress(profile, stamp)
+        # 本次事务刚建出来的行不能被收尾清理误删
+        board.protected_sections = set(getattr(self, "_tx_created_sections", ()) or ())
+        board.protected_quests = set(getattr(self, "_tx_created_quests", ()) or ())
         return board.sync(keep_transient=keep_transient), []
 
     # ------------------------------------------------------------ 基础
@@ -2547,15 +2553,30 @@ class Editor:
                 section_row = row
                 break
         quest_rows = {str(row.get("questBattleId")): row for row in self.rows("userQuestBattleList")}
+        graph = self.chapter_graph
+        # 列出本节**全部**战斗，不只是通关判据。主线每节的挑战关（HARD）不在
+        # requiredQuestIds 里，只列判据会让整批挑战关看不见、也没法编辑。
+        required = {int(x) for x in rules.get("requiredQuestIds") or []}
+        all_ids = graph.all_quests_of_section(section_id)
+        if not all_ids:
+            all_ids = sorted(required)
         quests = []
-        for qid in rules.get("requiredQuestIds") or []:
+        for qid in all_ids:
             row = quest_rows.get(str(qid)) or {}
+            node = graph.dep.quest(qid) or {}
+            kind = node.get("type") or "NORMAL"
             quests.append({
-                "questBattleId": qid,
+                "questBattleId": int(qid),
                 "present": bool(row),
                 "cleared": row.get("cleared") is True,
                 "clearCount": row.get("clearCount"),
                 "missions": [row.get("missionStatus%d" % index) for index in range(1, 4)],
+                # NORMAL = 普通关，HARD = 挑战关（同一个关卡的高难版本），
+                # 其余（ENDLESS 等）原样透出，由前端按标签分组。
+                "questBattleType": kind,
+                "challenge": kind == "HARD",
+                "required": int(qid) in required,
+                "index": node.get("index"),
             })
         meta = self.catalog.section(section_id)
         return {
@@ -2810,6 +2831,8 @@ class Editor:
             raise ValidationError("没有章节 %s 的数据" % chapter_id, code="path_missing")
         board = self.progress(profile)
         order, touched = board.set_chapter_chain(chapter_id, cleared)
+        if cleared:
+            self._fill_forward(profile, extra)
         extra.add("state.userSectionList")
         extra.add("state.userQuestBattleList")
         extra.add("state.userChapterList")
@@ -3282,6 +3305,9 @@ class Editor:
         if getattr(self, "_session_baseline", None) is None:
             self._session_baseline = copy.deepcopy(self.profile)
         self._tx_baseline = self._session_baseline
+        # 本次事务新建的行。handler 里登记，收尾清理时保护。
+        self._tx_created_sections = set()
+        self._tx_created_quests = set()
         before = jsjson.dumps(working)
         extra_allowed = set()
         results = []
@@ -3298,7 +3324,8 @@ class Editor:
         # 维护的状态，就少一类「记了脏没清」的 bug。
         keep = any(str(op.get("op")).endswith(".ensure") for op in ops)
         outcome, _ = self.sync_progress(working, keep_transient=keep)
-        if outcome.get("chapters") or outcome.get("entrances") or outcome.get("dropped"):
+        if any(outcome.get(key) for key in ("filled", "chain", "removed",
+                                            "chapters", "dropped")):
             results.append(outcome)
         self._assert_only_supported(working, extra_allowed)
         self._validate(working)
@@ -3307,8 +3334,9 @@ class Editor:
             return {"changed": [], "noop": True}
         changed = diff_paths(self.profile, working)
         self.profile = working
-        # 显式补行（*.ensure）补出来的行是玩家要的，提交后并入会话基线，
-        # 否则下一次事务的清理会把它当成「凑状态补的空壳」删掉。
+        # 只有**显式补行**（*.ensure，玩家主动要的行）才并入会话基线。
+        # 推导补出来的行（forward-fill / 章入口）不并入——它们是推论的产物，
+        # 活动重置时要能识别成「本次补的」并收回，否则重置会留下痕迹。
         if any(str(op.get("op")).endswith(".ensure") for op in ops):
             for table, key_field in (("userSectionList", "sectionId"),
                                      ("userQuestBattleList", "questBattleId")):
@@ -3966,12 +3994,27 @@ class Editor:
                                   code="story_owner_mismatch")
         board = self.progress(profile)
         touched = 0
-        if board.set_section(section_id, cleared=cleared,
-                             can_play=True if cleared else None):
-            touched += 1
-        for qid in meta.get("questBattleIds") or []:
+        # 缺行时补建：玩家点的就是「这段剧情我通了」，缺行正是要补的进度。
+        if board.section(section_id) is None and cleared:
+            self._section_row_or_create(profile, section_id, op, extra)
+            board = self.progress(profile)
+        # 战斗清单以依赖图为准：stories_catalog 只收录已解锁的衣装剧情，
+        # 玩家还没拥有的那段拿不到 questBattleIds，但玩家点「通了」依然要落地。
+        quest_ids = [int(q) for q in (meta.get("questBattleIds") or [])]
+        if not quest_ids:
+            entry = board.graph.section_sources(section_id).get("characterStory") or {}
+            quest_ids = [int(q) for q in (entry.get("quests") or [])]
+        if not quest_ids:
+            quest_ids = [int(q) for q in board.graph.all_quests_of_section(section_id)]
+        # 只改战斗（事实），小节 cleared 与 canPlay 由 sync 推导
+        for qid in quest_ids:
+            if board.quest(qid) is None and cleared:
+                self._quest_row_or_create(profile, qid, op, extra)
+                board = self.progress(profile)
             if board.set_quest(int(qid), cleared=cleared):
                 touched += 1
+        if cleared:
+            self._fill_forward(profile, extra)
         extra.add("state.userSectionList")
         extra.add("state.userQuestBattleList")
         return {"sectionId": section_id, "cleared": cleared, "touched": touched}
@@ -4701,11 +4744,19 @@ class Editor:
         return {"key": key, "group": label, "scope": scope, "changed": touched}
 
     def _event_ensure_section(self, profile, section_id, extra, can_play=True):
-        """活动小节：走进度板块，不再有第二套实现。"""
+        """活动小节：走进度板块，不再有第二套实现。
+
+        canPlay 不接受写入——行存在即可玩（游戏建行时唯一赋值 true）。
+        """
         board = self.progress(profile)
-        board.set_section(section_id, can_play=bool(can_play))
         row = board.section(section_id)
-        extra.add("state.userSectionList")
+        if row is None:
+            row, created = board.store.ensure("userSectionList", "sectionId",
+                                              int(section_id),
+                                              board._section_template())
+            if created:
+                getattr(self, "_tx_created_sections", set()).add(int(section_id))
+            extra.add("state.userSectionList")
         return _DictRow(row)
 
     def _event_ensure_battle(self, profile, quest_id, extra):
@@ -5347,17 +5398,34 @@ class Editor:
 
     def _op_quest_set(self, profile, op, _force, extra):
         quest_id = op.get("questBattleId")
-        target = None
-        for row in profile["state"].get("userQuestBattleList") or []:
-            if str(row.get("questBattleId")) == str(quest_id):
-                target = row
-                break
-        if target is None:
-            raise ValidationError("找不到任务: %r" % (quest_id,), code="path_missing")
+        target = self._quest_row_or_create(profile, quest_id, op, extra)
         base = "state.userQuestBattleList[questBattleId=%s]" % quest_id
         if "cleared" in op:
-            target["cleared"] = _bool(op["cleared"], "cleared")
+            cleared = _bool(op["cleared"], "cleared")
+            target["cleared"] = cleared
             extra.add(base + ".cleared")
+            # 通关即三星：这一仗打完了，mission 是它的结算产物。
+            # 条件码为空的（数据里没有这一条）保持 NONE，其余随通关一起置达成。
+            for index, code in enumerate(self.chapter_graph.mission_codes(quest_id),
+                                         start=1):
+                key = "missionStatus%d" % index
+                if not code:
+                    if target.get(key) != MISSION_NONE:
+                        target[key] = MISSION_NONE
+                        extra.add("%s.%s" % (base, key))
+                    continue
+                wanted = MISSION_CLEARED if cleared else MISSION_NOT_CLEAR
+                if target.get(key) != wanted:
+                    target[key] = wanted
+                    extra.add("%s.%s" % (base, key))
+            if "clearCount" in target:
+                wanted_count = max(1, int(target.get("clearCount") or 0)) if cleared else 0
+                if int(target.get("clearCount") or 0) != wanted_count:
+                    target["clearCount"] = wanted_count
+                    extra.add(base + ".clearCount")
+            # 向前补齐：只往前推，回退方向不调用。
+            if cleared:
+                self._fill_forward(profile, extra)
         if "clearCount" in op:
             target["clearCount"] = _int(op["clearCount"], "clearCount", 0, 2 ** 53 - 1)
             extra.add(base + ".clearCount")
@@ -5376,6 +5444,68 @@ class Editor:
                 target["missionStatus%d" % index] = status
                 extra.add(base + ".missionStatus%d" % index)
 
+    # ---------------------------------------------------------- 缺行补建
+    #
+    # 剧情页会把数据包里的全部战斗都列出来（含 present=False）。玩家点「通关」
+    # 的意图是「这一关我打过了」，所以缺行时按数据包补齐，而不是报 path_missing。
+
+    def _fill_forward(self, profile, extra):
+        """向前补齐：任何粒度通关后，把它前面的空洞填掉。
+
+        调用时机是「本次事务往通关方向走」——回退时不调用，否则退一关会被
+        立刻补回去，玩家永远退不动。
+        """
+        board = self.progress(profile)
+        filled = board.reconcile()
+        if filled:
+            extra.add("state.userQuestBattleList")
+            extra.add("state.userSectionList")
+        return filled
+
+    def _quest_row_or_create(self, profile, quest_id, op, extra):
+        """取战斗行；存档里还没有就按数据包补齐再返回。"""
+        for row in profile["state"].get("userQuestBattleList") or []:
+            if str(row.get("questBattleId")) == str(quest_id):
+                return row
+        graph = self.chapter_graph
+        node = graph.dep.quest(quest_id)
+        if node is None:
+            raise ValidationError("数据包里没有任务 %r" % (quest_id,), code="path_missing")
+        board = self.progress(profile)
+        stamp = self.stamp()
+        row, created = board.store.ensure("userQuestBattleList", "questBattleId",
+                                          int(quest_id), board._quest_template())
+        if created:
+            getattr(self, "_tx_created_quests", set()).add(int(quest_id))
+        # 三星条件码以依赖图为准（覆盖全部 10024 条战斗）。
+        for index, code in enumerate(graph.mission_codes(quest_id), start=1):
+            row["missionStatus%d" % index] = MISSION_NOT_CLEAR if code else MISSION_NONE
+        if not row.get("createdAt") and stamp:
+            row["createdAt"] = stamp
+        extra.add("state.userQuestBattleList[questBattleId=%s]" % quest_id)
+        # 战斗行补出来了，它所属的小节也得有行，否则 sync 会把它当空壳删掉
+        section_id = node.get("sectionId")
+        if section_id is not None:
+            self._section_row_or_create(profile, section_id, op, extra)
+        return row
+
+    def _section_row_or_create(self, profile, section_id, op, extra):
+        """取小节行；存档里还没有就按数据包补齐再返回。"""
+        for row in profile["state"].get("userSectionList") or []:
+            if str(row.get("sectionId")) == str(section_id):
+                return row
+        board = self.progress(profile)
+        row, created = board.store.ensure("userSectionList", "sectionId",
+                                          int(section_id), board._section_template())
+        if created:
+            getattr(self, "_tx_created_sections", set()).add(int(section_id))
+        stamp = self.stamp()
+        if not row.get("createdAt") and stamp:
+            row["createdAt"] = stamp
+        row["canPlay"] = True
+        extra.add("state.userSectionList[sectionId=%s]" % section_id)
+        return row
+
     def _op_quest_bulk(self, profile, op, _force, extra):
         """批量改全部战斗。"""
         cleared = _bool(op.get("cleared"), "cleared")
@@ -5392,24 +5522,36 @@ class Editor:
         extra.add("state.userQuestBattleList")
         return {"quests": touched}
     def _op_section_set(self, profile, op, _force, extra):
-        """逐个小节调节可玩 / 已通。"""
+        """单个小节的通关状态。
+
+        canPlay 不再接受外部写入：它由「行是否存在」决定（游戏建行即置 true），
+        玩家能改的只有 cleared。而 cleared 本身也是推论——由本节战斗是否全通推出，
+        所以这里只改战斗。
+        """
         section_id = op.get("sectionId")
-        target = None
-        for row in profile["state"].get("userSectionList") or []:
-            if str(row.get("sectionId")) == str(section_id):
-                target = row
-                break
-        if target is None:
-            raise ValidationError("找不到小节: %r" % (section_id,), code="path_missing")
-        base = "state.userSectionList[sectionId=%s]" % section_id
         if "canPlay" in op:
-            target["canPlay"] = _bool(op["canPlay"], "canPlay")
-            extra.add(base + ".canPlay")
-        if "cleared" in op:
-            target["cleared"] = _bool(op["cleared"], "cleared")
-            extra.add(base + ".cleared")
-        if "canPlay" not in op and "cleared" not in op:
-            raise ValidationError("canPlay / cleared 至少要给一个", code="invalid_value")
+            raise ValidationError(
+                "解锁状态由算法维持，不能单独调节；请改 cleared",
+                code="canplay_derived")
+        if "cleared" not in op:
+            raise ValidationError("需要 cleared", code="invalid_value")
+        board = self.progress(profile)
+        if board.section(section_id) is None:
+            # 存档里没有这一节时按数据包补出来——玩家点的就是「这一节我通了」。
+            # 数据包里也没有才拒绝。
+            if self.chapter_graph.dep.section(section_id) is None:
+                raise ValidationError("数据包里没有小节: %r" % (section_id,),
+                                      code="path_missing")
+            self._section_row_or_create(profile, section_id, op, extra)
+            board = self.progress(profile)
+        cleared = _bool(op["cleared"], "cleared")
+        for qid in board.graph.quests_of_section(section_id):
+            board.set_quest(int(qid), cleared=cleared)
+        if cleared:
+            self._fill_forward(profile, extra)
+        extra.add("state.userSectionList[sectionId=%s]" % section_id)
+        extra.add("state.userQuestBattleList")
+        return {"sectionId": section_id, "cleared": cleared}
 
     # ============================================================ 剧情一致性
     #
@@ -5470,15 +5612,9 @@ class Editor:
             extra.add(base + ".clearedAt")
 
     def _op_quest_mission(self, profile, op, _force, extra):
-        """任务行里的单条 mission 标记切换。"""
+        """任务行里的单条 mission 标记切换。缺行时同样补建。"""
         quest_id = op.get("questBattleId")
-        target = None
-        for row in profile["state"].get("userQuestBattleList") or []:
-            if str(row.get("questBattleId")) == str(quest_id):
-                target = row
-                break
-        if target is None:
-            raise ValidationError("找不到任务: %r" % (quest_id,), code="path_missing")
+        target = self._quest_row_or_create(profile, quest_id, op, extra)
         index = _int(op.get("index"), "index", 1, 3)
         status = _mission_status(op.get("status"))
         key = "missionStatus%d" % index
@@ -5541,13 +5677,15 @@ class Editor:
             sid = str(raw_id)
             if sid in existing:
                 continue
-            board.store.ensure("userSectionList", "sectionId",
-                               int(sid) if sid.isdigit() else sid,
-                               board._section_template(
-                                   True if can_play is None else _bool(can_play, "canPlay")))
-            row = board.section(int(sid)) if sid.isdigit() else None
+            row, created = board.store.ensure(
+                "userSectionList", "sectionId",
+                int(sid) if sid.isdigit() else sid, board._section_template())
+            if created:
+                getattr(self, "_tx_created_sections", set()).add(int(sid))
             if row is not None and cleared is True:
-                row["cleared"] = True
+                # cleared 是推论：把它落到战斗上，不要直接写小节字段
+                for qid in board.graph.quests_of_section(int(sid)):
+                    board.set_quest(int(qid), cleared=True)
             existing.add(sid)
             added += 1
         if not added:
@@ -5555,46 +5693,46 @@ class Editor:
         extra.add("state.userSectionList")
         return {"added": added}
     def _op_section_bulk(self, profile, op, _force, extra):
-        """批量改全部小节。"""
+        """批量改全部小节。canPlay 由算法维持，不接受写入。"""
+        if "canPlay" in op:
+            raise ValidationError(
+                "解锁状态由算法维持，不能单独调节；请改 cleared",
+                code="canplay_derived")
         cleared = _bool(op.get("cleared"), "cleared")
-        can_play = _bool(op.get("canPlay"), "canPlay")
         board = self.progress(profile)
         touched = 0
         for row in list(board.sections()):
             sid = row.get("sectionId")
             if sid is None:
                 continue
-            if int(row.get("cleared") is True) == int(cleared) and                     int(row.get("canPlay") is True) == int(can_play):
-                continue
-            if board.set_section(int(sid), cleared=cleared, can_play=can_play):
-                touched += 1
+            for qid in board.graph.quests_of_section(int(sid)):
+                if board.set_quest(int(qid), cleared=cleared):
+                    touched += 1
         if not touched:
             # 全部小节已经是目标状态：这是幂等成功，不是错误
             return {"sections": 0, "already": True}
-        extra.add("state.userSectionList")
-        return {"sections": touched}
-    def _op_chapter_bulk(self, profile, op, _force, extra):
-        """批量改章节 = 批量改小节，章节状态随后重算。"""
-        cleared = _bool(op.get("cleared"), "cleared")
-        data = self.unlocks_catalog()
-        chapters_meta = data.get("chapters") or {}
-        stamp = self.stamp()
-        touched = 0
-        for chapter_id in chapters_meta:
-            meta = chapters_meta[str(chapter_id)]
-            for sid in meta.get("sections") or []:
-                if self._ensure_section(profile, int(sid), cleared, stamp):
-                    touched += 1
-            if cleared:
-                for sid in meta.get("sections") or []:
-                    rules = (data.get("bySection") or {}).get(str(sid)) or {}
-                    for qid in rules.get("requiredQuestIds") or []:
-                        if self._ensure_quest(profile, qid, True, stamp):
-                            touched += 1
-        if not touched:
-            raise ValidationError("这些小节已经是目标状态", code="already_present")
+        if cleared:
+            self._fill_forward(profile, extra)
         extra.add("state.userSectionList")
         extra.add("state.userQuestBattleList")
+        return {"sections": touched}
+    def _op_chapter_bulk(self, profile, op, _force, extra):
+        """批量改章节 = 批量改战斗，章节状态随后由 sync 推导。"""
+        cleared = _bool(op.get("cleared"), "cleared")
+        board = self.progress(profile)
+        touched = 0
+        for cid in board.graph.dep.chapter_ids():
+            for sid in board.graph.sections_of(cid):
+                for qid in board.graph.all_quests_of_section(sid):
+                    if board.set_quest(int(qid), cleared=cleared):
+                        touched += 1
+        if not touched:
+            raise ValidationError("这些战斗已经是目标状态", code="already_present")
+        if cleared:
+            self._fill_forward(profile, extra)
+        extra.add("state.userSectionList")
+        extra.add("state.userQuestBattleList")
+        return {"quests": touched}
 
     def _op_challenge_clear(self, profile, op, _force, extra):
         table = op.get("table")

@@ -335,7 +335,18 @@ def main():
             break
     check("存在未收录小节", missing_section is not None, str(missing_section))
     if missing_section:
-        editor.apply([{"op": "section.ensure", "sectionId": missing_section, "canPlay": True}])
+        # 有些节在章节树里标 stored=False（该章还没收录），但行其实已经在存档里，
+        # 这时它属于玩家真实进度，sync 不会动它——直接断言存在即可。
+        # canPlay 不接受写入，由 sync 按依赖图推导。
+        present = {str(row.get("sectionId"))
+                   for row in editor.profile["state"]["userSectionList"]}
+        if str(missing_section) not in present:
+            try:
+                editor.apply([{"op": "section.ensure", "sectionId": missing_section,
+                               "cleared": True}])
+            except ValidationError as exc:
+                if exc.code != "already_present":
+                    raise
         check("未收录小节可以补行",
               any(str(row.get("sectionId")) == str(missing_section)
                   for row in editor.profile["state"]["userSectionList"]), str(missing_section))

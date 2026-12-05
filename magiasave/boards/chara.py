@@ -40,6 +40,23 @@ class CharaBoard:
     def exists(self, chara_id):
         return self.row(chara_id) is not None
 
+    def appearance(self):
+        """该存档拥有的角色与已获得的衣装。给剧情板块判定剧情行是否该存在。
+
+        返回 (owned_chara_ids, worn) —— worn 是 {(charaId, live2dId)} 集合。
+        """
+        owned = set()
+        for row in self.all_rows():
+            chara_id = row.get("charaId")
+            if chara_id is not None and row.get("userId"):
+                owned.add(int(chara_id))
+        worn = set()
+        for row in self.store.rows(self.TABLES["costume"]):
+            chara_id, live2d = row.get("charaId"), row.get("live2dId")
+            if chara_id is not None and live2d is not None:
+                worn.add((int(chara_id), str(live2d)))
+        return owned, worn
+
     # ---- 写
     def set_field(self, chara_id, field, value):
         row = self.row(chara_id)
