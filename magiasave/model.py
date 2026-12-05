@@ -21,7 +21,6 @@ from .chaptergraph import ChapterGraph
 from .store import StateStore
 from .boards import build_boards
 from .boards.progress import ProgressBoard
-from .progresssync import ProgressSync
 from .masters import Masters
 
 _DATA_DIR = paths.data_dir()
@@ -4147,7 +4146,7 @@ class Editor:
         if cleared:
             changed, before, after = branch.choose(event_id, alternative_id)
         else:
-            changed = branch.unchosse(event_id, alternative_id)
+            changed = branch.unchoose(event_id, alternative_id)
             before = after = branch.alternatives(event_id)
         if changed:
             extra.add("eventBranchState")

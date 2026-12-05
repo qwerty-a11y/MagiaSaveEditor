@@ -153,7 +153,7 @@ class BranchBoard:
         after = dict(row.get("alternatives") or {})
         return True, before, after
 
-    def unchosse(self, event_id, alternative_id):
+    def unchoose(self, event_id, alternative_id):
         """撤销一个分支选择（编辑器独有能力，游戏里没有）。
 
         游戏只有累加；编辑器要能退回去，所以把计数清零而不是删键，
