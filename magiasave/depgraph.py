@@ -56,6 +56,7 @@ class DepGraph:
         self.chapters = data.get("chapters") or {}
         self.sections = data.get("sections") or {}
         self.quests = data.get("quests") or {}
+        self.branch = data.get("branch") or {}
         self.counts = data.get("counts") or {}
 
     # ---------------------------------------------------------------- 节点
@@ -76,6 +77,35 @@ class DepGraph:
 
     def quest_ids(self):
         return sorted(int(k) for k in self.quests)
+
+    # -------------------------------------------------------- 分支活动剧情树
+    def branch_event(self, event_id):
+        """一个分支活动的全部剧情树数据。"""
+        return self.branch.get(str(event_id))
+
+    def branch_event_ids(self):
+        return sorted(int(k) for k in self.branch)
+
+    def branch_point(self, quest_id):
+        """这场战斗在剧情树里的节点；不是分支活动的关卡返回 None。"""
+        key = str(quest_id)
+        for event in self.branch.values():
+            point = (event.get("points") or {}).get(key)
+            if point is not None:
+                return point
+        return None
+
+    def branch_of_quest(self, quest_id):
+        """这场战斗属于哪个分支活动。"""
+        key = str(quest_id)
+        for event_id, event in self.branch.items():
+            if key in (event.get("points") or {}):
+                return int(event_id)
+        return None
+
+    def branch_points(self, event_id):
+        event = self.branch_event(event_id) or {}
+        return event.get("points") or {}
 
     # ------------------------------------------------------------- 章 → 小节
     def sections_of(self, chapter_id):

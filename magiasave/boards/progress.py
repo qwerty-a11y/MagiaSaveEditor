@@ -26,16 +26,29 @@ QUEST_STATE = ("cleared", "clearCount", "rewardDone",
 
 
 class ProgressBoard:
-    def __init__(self, store, graph, baseline=None, stamp=None, peers=None):
+    def __init__(self, store, graph, baseline=None, stamp=None, peers=None,
+                 profile=None):
         self.store = store
         self.graph = graph
+        # profile 是整棵树。分支活动的选择状态在 profile.eventBranchState，
+        # 不在 state 里，所以必须留着整棵树的引用。
+        self.profile = profile if profile is not None else store.state
         self.baseline = baseline or {}
         self.stamp = stamp
         self.peers = peers or {}
+        self._branch = None
         # 本次事务刚建出来的行：A0 只清理这里的行（上游不成立才收回）。
         # 之前就存在的行一律不删——那是玩家进度。
         self.created_sections = set()
         self.created_quests = set()
+
+    # ---- 分支活动：条件判定与选择状态
+    def branch(self):
+        """延迟建 BranchBoard：只有碰到分支活动才需要它。"""
+        if self._branch is None:
+            from .branch import BranchBoard
+            self._branch = BranchBoard(self)
+        return self._branch
 
     # ---- 事实层：读
     def section(self, section_id):
@@ -182,10 +195,6 @@ class ProgressBoard:
     def chapter_row(self, chapter_id):
         return self.store.find(CHAPTER_TABLE, CHAPTER_KEY, int(chapter_id))
 
-    # 剧情自洽只管主线与支线。其余族（魔法少女剧情、衣装剧情、第三部、
-    # 活动族…）各有独立生命周期，这里既不校验它们的合法性，也不改它们的行。
-    # 由剧情自洽逻辑负责的族。
-    #
     # 由剧情自洽逻辑**推导 cleared** 的族。
     #
     # 判据统一是「requiredQuestIds 全部通关」——这是游戏 settlement.js 的规则。
@@ -195,9 +204,10 @@ class ProgressBoard:
     #   TOWER            活动塔：有 required，无门控
     #   DAILYTOWER       每日塔：有 required + 节内链式（openSection 193 条）
     #   EXTERMINATION    歼灭战：节内链式 + 战斗全通
+    #   BRANCH           分支活动：每节一场战斗，cleared 看那一场；
+    #                    "能不能打"另由 _sync_branch_points 按分支条件算
     #
     # 不在这里的：
-    #   BRANCH       门控是分支选择（alternative / itemId / OR），单独实现
     #   GROUPBATTLE  没有 requiredQuestIds；胜负由族内自己的结算决定，
     #                套「战斗全通」会得出与存档矛盾的结果（420341 就是反例：
     #                存档里 cleared=False，但它的战斗是通关的）
@@ -205,12 +215,18 @@ class ProgressBoard:
     #   CHARA/COSTUME 角色剧情 / 衣装剧情，by design 不参与主线自洽
     MANAGED_QUEST_TYPES = (
         "MAIN", "SUB", "EVENT_S", "TOWER", "DAILYTOWER", "EXTERMINATION",
+        "BRANCH",
     )
 
     def manages(self, section_id):
         """这一节的 cleared / 前置链是否由剧情自洽逻辑负责。"""
         node = self.graph.dep.section(section_id) or {}
         return node.get("questType") in self.MANAGED_QUEST_TYPES
+
+    def manages_branch(self, section_id):
+        """这一段是分支活动的小节。"""
+        node = self.graph.dep.section(section_id) or {}
+        return node.get("questType") == "BRANCH"
 
     def _clear_predicate(self, section_id):
         """这一节「通关」的战斗判据；不受管的节返回空（不推 cleared）。
@@ -508,6 +524,51 @@ class ProgressBoard:
             removed += self.drop_story(sid)
         return removed
 
+    def _sync_branch_points(self):
+        """分支活动的建行 / 删行。
+
+        「有行 = 可玩」的语义在这里同样成立：入边满足就建行，不满足就删。
+        只处理 BRANCH 族的关卡，其余族不受影响。
+
+        每轮只处理一次，不递归：一个点的状态变化只影响它的下游，
+        下游在 settle 的下一轮里会被处理到。
+        """
+        branch = self.branch()
+        sections = {int(r.get(SECTION_KEY)): r for r in self.sections()
+                    if r.get(SECTION_KEY) is not None}
+        quest_ids = {int(r.get(QUEST_KEY)) for r in self.quests()
+                     if r.get(QUEST_KEY) is not None}
+        cleared = self.cleared_quests()
+        touched = 0
+        for event_id in self.graph.branch_event_ids():
+            for key, point in self.graph.branch_points(event_id).items():
+                quest_id = int(key)
+                if quest_id in cleared:
+                    continue        # 已通关的关卡不删，那是玩家进度
+                open_now = branch.branch_open(quest_id)
+                present = quest_id in quest_ids
+                if open_now and not present:
+                    owner = self.graph.dep.section_of_quest(quest_id)
+                    if owner is not None and self.section(int(owner)) is None:
+                        row, _ = self.store.ensure(SECTION_TABLE, SECTION_KEY,
+                                                   int(owner),
+                                                   self._section_template())
+                        row['canPlay'] = True
+                        sections[int(owner)] = row
+                    self.store.ensure(QUEST_TABLE, QUEST_KEY, quest_id,
+                                      self._quest_template())
+                    quest_ids.add(quest_id)
+                    touched += 1
+                elif not open_now and present:
+                    anchored = set(getattr(self, 'anchored_sections', ()) or ())
+                    owner = self.graph.dep.section_of_quest(quest_id)
+                    if owner is not None and int(owner) in anchored:
+                        continue
+                    self.store.remove(QUEST_TABLE, QUEST_KEY, quest_id)
+                    quest_ids.discard(quest_id)
+                    touched += 1
+        return touched
+
     def fill_chapter(self, chapter_id):
         """整章通关时把本章还没通的话补齐。
 
@@ -605,6 +666,11 @@ class ProgressBoard:
             touched += added
             if not added:
                 break
+
+        # 分支活动：入边满足就建行，不满足就删行。
+        # 它的门控是 quest / item / alternative 三选一组合，不能用「战斗全通」
+        # 或者「前置话通关」来表达，必须按节点的 requires 逐条求值。
+        touched += self._sync_branch_points()
 
         # 挑战关：本话普通关全通后按链式顺序开放（每轮只开一场）
         touched += self._unlock_challenges()

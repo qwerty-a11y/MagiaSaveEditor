@@ -14,8 +14,12 @@ from .progress import ProgressBoard
 from .status import StatusBoard
 
 
-def build_boards(state, graph=None, baseline=None, stamp=None):
-    """建全部板块。返回 {名字: 板块}。"""
+def build_boards(state, graph=None, baseline=None, stamp=None, profile=None):
+    """建全部板块。返回 {名字: 板块}。
+
+    profile 是整棵树：分支活动的选择状态在 profile.eventBranchState，
+    不在 state 里，所以 ProgressBoard 需要它。
+    """
     store = StateStore(state)
     boards = {}
 
@@ -29,5 +33,6 @@ def build_boards(state, graph=None, baseline=None, stamp=None):
     boards["chara"] = CharaBoard(store, stamp=stamp, peers=boards)
     if graph is not None:
         boards["progress"] = ProgressBoard(store, graph, baseline=baseline or {},
-                                           stamp=stamp, peers=boards)
+                                           stamp=stamp, peers=boards,
+                                           profile=profile)
     return boards

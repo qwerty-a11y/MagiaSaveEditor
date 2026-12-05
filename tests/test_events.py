@@ -352,13 +352,16 @@ def main():
         before_rows = {int(r["sectionId"]) for r in scratch.state["userSectionList"]}
         scratch.apply([{"op": "event.clear", "key": key, "scope": "all"}])
         scratch.apply([{"op": "event.reset", "key": key, "scope": "all"}])
-        # 衣装剧情节（COSTUME）由「拥有该衣装」决定，游戏每次读档都会重建，
-        # 与活动重置无关——差异只剩 userSectionList 的数组长度。
+        # 这两类是「读档时游戏自己会重建」的行，与活动重置无关：
+        #   衣装剧情节（COSTUME）——由「拥有该衣装」决定
+        #   分支活动入口节（BRANCH，无入边的根节点）——由分支条件决定
+        # 差异只剩 userSectionList 的数组长度。
         added = {int(r["sectionId"]) for r in scratch.state["userSectionList"]} - before_rows
         graph = scratch.chapter_graph
         cosmetic = {sid for sid in added
                     if (graph.section_sources(sid).get("characterStory") or {})
-                    .get("family") == "COSTUME"}
+                    .get("family") == "COSTUME"
+                    or (graph.dep.section(sid) or {}).get("questType") == "BRANCH"}
         leftover = profile_diff(scratch)
         if cosmetic:
             leftover = [item for item in leftover

@@ -90,6 +90,10 @@ _ALLOWED_PATTERNS = [
     # canPlay 单独整行放行：推导过程要写它，而推导与外部写入走同一条 diff 通道，
     # 只能靠这条区分（外部写入已经在 _op_* 里被 canplay_derived 拒绝）。
     r"^state\.userSectionList\[\d+\]\.canPlay$",
+    # 分支活动的选择状态。在 profile 顶层而不在 state 里。
+    # 只放行 alternatives 一条路径：pending / lastAlternative 是游戏内部事务
+    # 状态，编辑器不碰——改了会破坏选择重试的幂等语义。
+    r"^eventBranchState(\.\d+)?(\.alternatives(\.\d+)?)?$",
     r"^state\.userSectionList\[\d+\]\.(sectionId|userId|createdAt|cleared|clearedAt)$",
     r"^state\.userQuestBattleList\[\d+\]\.(questBattleId|userId|createdAt|cleared|clearCount|rewardDone|maxDamage|firstClearedAt|lastClearedAt|missionStatus1|missionStatus2|missionStatus3)$",
     r"^state\.userChapterList(\[\d+\]\.(chapterId|cleared|canPlay|clearedAt|userId|createdAt))?$",
@@ -335,7 +339,7 @@ class Editor:
             built = build_boards(
                 state, graph=self.chapter_graph,
                 baseline=(getattr(self, "_tx_baseline", None) or self._session_baseline),
-                stamp=stamp or self.stamp())
+                stamp=stamp or self.stamp(), profile=profile)
             self._board_cache = (state, built)
         boards = self._board_cache[1]
         stamp = stamp or self.stamp()
@@ -4121,6 +4125,100 @@ class Editor:
         if not removed:
             raise ValidationError("没有主数据里不存在的衣装", code="already_present")
         extra.add("state.userLive2dList")
+
+    # ---- 分支活动
+    def _op_branch_choice(self, profile, op, _force, extra):
+        """选一个分支。
+
+        只写 eventBranchState[eventId].alternatives —— 那是"选过哪条分支"的
+        唯一权威字段。pending / lastAlternative 是游戏内部事务状态，不碰。
+        选择改变后要重跑推导：新分支可能解锁一批节点，旧状态的节点要收回。
+        """
+        event_id = _int(op.get("eventId"), "eventId", 1)
+        alternative_id = _int(op.get("alternativeId"), "alternativeId", 1)
+        cleared = _bool(op.get("cleared", True), "cleared")
+        graph = self.chapter_graph
+        event = graph.branch_event(event_id)
+        if event is None:
+            raise ValidationError("没有分支活动 %s 的数据" % event_id,
+                                  code="path_missing")
+        board = self.progress(profile)
+        branch = board.branch()
+        if cleared:
+            changed, before, after = branch.choose(event_id, alternative_id)
+        else:
+            changed = branch.unchosse(event_id, alternative_id)
+            before = after = branch.alternatives(event_id)
+        if changed:
+            extra.add("eventBranchState")
+            extra.add("eventBranchState[%s]" % event_id)
+            extra.add("state.userSectionList")
+            extra.add("state.userQuestBattleList")
+        return {"eventId": event_id, "alternativeId": alternative_id,
+                "cleared": cleared, "changed": changed,
+                "alternatives": {str(k): v for k, v in after.items()}}
+
+    def _op_branch_item(self, profile, op, _force, extra):
+        """改活动道具数量。
+
+        分支活动的道具既是门票（解锁分部）也是重打消耗（角色碎片），
+        所以要在活动详情页直接改。
+        """
+        item_id = op.get("itemId")
+        if not item_id:
+            raise ValidationError("需要 itemId", code="invalid_value")
+        quantity = _int(op.get("quantity"), "quantity", 0, 2 ** 53 - 1)
+        board = self.progress(profile)
+        changed, before, after = board.branch().set_item_quantity(item_id, quantity)
+        if changed:
+            extra.add("state.userItemList")
+            extra.add("state.userItemList[itemId=%s]" % item_id)
+        return {"itemId": item_id, "before": before, "after": after,
+                "changed": changed}
+
+    def _op_branch_quest(self, profile, op, _force, extra):
+        """分支活动里单场战斗的通关状态。门控不满足时不许通关。"""
+        quest_id = op.get("questBattleId")
+        if quest_id is None:
+            raise ValidationError("需要 questBattleId", code="invalid_value")
+        cleared = _bool(op.get("cleared"), "cleared")
+        graph = self.chapter_graph
+        event_id = graph.branch_of_quest(quest_id)
+        if event_id is None:
+            raise ValidationError("%s 不是分支活动的关卡" % quest_id,
+                                  code="path_missing")
+        board = self.progress(profile)
+        branch = board.branch()
+        if cleared and not branch.branch_open(int(quest_id)):
+            missing = [item["text"] for item in branch.branch_requirements(quest_id)
+                       if not item["ok"]]
+            raise ValidationError("解锁条件未满足：" + "；".join(missing),
+                                  code="branch_locked")
+        target = self._quest_row_or_create(profile, quest_id, op, extra)
+        base = "state.userQuestBattleList[questBattleId=%s]" % quest_id
+        target["cleared"] = cleared
+        extra.add(base + ".cleared")
+        # 通关即三星，和主线一致
+        for index, code in enumerate(graph.mission_codes(quest_id), start=1):
+            key = "missionStatus%d" % index
+            if not code:
+                if target.get(key) != MISSION_NONE:
+                    target[key] = MISSION_NONE
+                    extra.add("%s.%s" % (base, key))
+                continue
+            wanted = MISSION_CLEARED if cleared else MISSION_NOT_CLEAR
+            if target.get(key) != wanted:
+                target[key] = wanted
+                extra.add("%s.%s" % (base, key))
+        if "clearCount" in target:
+            wanted_count = max(1, int(target.get("clearCount") or 0)) if cleared else 0
+            if int(target.get("clearCount") or 0) != wanted_count:
+                target["clearCount"] = wanted_count
+                extra.add(base + ".clearCount")
+        extra.add("state.userSectionList")
+        extra.add("state.userQuestBattleList")
+        return {"questBattleId": quest_id, "eventId": event_id,
+                "cleared": cleared}
 
     def _op_costume_remove(self, profile, op, _force, extra):
         chara_row = self._find_chara_row(profile, op.get("charaId"))

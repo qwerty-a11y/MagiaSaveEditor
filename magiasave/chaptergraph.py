@@ -91,6 +91,21 @@ class ChapterGraph:
     def section_ids(self):
         return self.dep.section_ids()
 
+    def branch_event(self, event_id):
+        return self.dep.branch_event(event_id)
+
+    def branch_event_ids(self):
+        return self.dep.branch_event_ids()
+
+    def branch_point(self, quest_id):
+        return self.dep.branch_point(quest_id)
+
+    def branch_of_quest(self, quest_id):
+        return self.dep.branch_of_quest(quest_id)
+
+    def branch_points(self, event_id):
+        return self.dep.branch_points(event_id)
+
     def section_requires(self, section_id):
         """这一话直接依赖哪些话（话级 DFS 的边，导出时算好）。"""
         return self.dep.section_requires(section_id)

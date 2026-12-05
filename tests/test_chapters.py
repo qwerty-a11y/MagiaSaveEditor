@@ -224,13 +224,16 @@ def main():
     editor5.apply([{"op": "chapter.clear", "chapterId": 22, "cleared": False}])
     after5 = {int(r["sectionId"]): r for r in editor5.state["userSectionList"]}
     added = sorted(set(after5) - set(before5))
-    # 衣装剧情节（COSTUME）由「拥有该衣装」决定，游戏每次读档都会重建，
-    # 与本次编辑无关——不属于「回退不干净」。
+    # 这两类行是「读档时游戏自己会重建」的，与本次编辑无关：
+    #   衣装剧情节（COSTUME）——由「拥有该衣装」决定
+    #   分支活动入口节（BRANCH 根节点）——由分支条件决定
     graph5 = editor5.chapter_graph
     cosmetic = [sid for sid in added
                 if (graph5.section_sources(sid).get("characterStory") or {})
-                .get("family") == "COSTUME"]
-    check("保留的只有衣装剧情节", set(added) <= set(cosmetic), str(added))
+                .get("family") == "COSTUME"
+                or (graph5.dep.section(sid) or {}).get("questType") == "BRANCH"]
+    check("保留的只有自建行（衣装剧情 / 分支活动入口）",
+          set(added) <= set(cosmetic), str(added))
     # 逐行比对：除衣装剧情节外，章节 22 的编辑必须完全回退
     removed = sorted(set(before5) - set(after5))
     check("没有小节被误删", not removed, str(removed))
