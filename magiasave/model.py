@@ -1769,6 +1769,8 @@ class Editor:
             costume_name = None
             if live2d_id:
                 costume_name = (self._costume_entry(chara_id, live2d_id) or {}).get("name")
+            board = self.progress(self.profile)
+            requirements = board.story_requirements(section_id)
             return {
                 "sectionId": int(section_id),
                 "title": meta.get("title"),
@@ -1782,6 +1784,9 @@ class Editor:
                 "present": bool(section_row),
                 "canPlay": section_row.get("canPlay"),
                 "cleared": section_row.get("cleared") is True,
+                # 能否编辑：条件不全就不许点通关，界面把缺的条件列出来
+                "open": all(item["ok"] for item in requirements),
+                "requirements": requirements,
                 "quests": quests,
             }
 
@@ -3998,6 +4003,15 @@ class Editor:
             raise ValidationError("剧情段 %s 属于角色 %s" % (section_id, owner_id),
                                   code="story_owner_mismatch")
         board = self.progress(profile)
+        # 条件不满足时不许通关：这正是"解锁了才能改"的规则。
+        # 回退不受限制——玩家已经拥有的进度随时可以退。
+        if cleared:
+            missing = [item for item in board.story_requirements(section_id)
+                       if not item["ok"]]
+            if missing:
+                raise ValidationError(
+                    "解锁条件未满足：" + "；".join(item["text"] for item in missing),
+                    code="story_locked")
         touched = 0
         # 缺行时补建：玩家点的就是「这段剧情我通了」，缺行正是要补的进度。
         if board.section(section_id) is None and cleared:
@@ -4128,6 +4142,14 @@ class Editor:
             raise ValidationError("这件衣装还没获取", code="path_missing")
         rows.remove(target)
         extra.add("state.userLive2dList")
+        # 衣装没了，它的剧情段也没有存在依据：连带回退并删行
+        board = self.progress(profile)
+        removed = board.drop_costume_story(int(chara_row.get("charaId")), live2d_id)
+        if removed:
+            extra.add("state.userSectionList")
+            extra.add("state.userQuestBattleList")
+        return {"charaId": chara_row.get("charaId"), "live2dId": live2d_id,
+                "stories": removed}
 
     def _op_costume_equip(self, profile, op, _force, extra):
         chara_row = self._find_chara_row(profile, op.get("charaId"))
@@ -5178,6 +5200,14 @@ class Editor:
         if int(chara_id) in self.PROTECTED_CHARA_IDS:
             raise ValidationError("环彩羽是剧情起点角色，不允许删除", code="chara_protected")
 
+        # 剧情要先清：角色板块删完角色行之后，就再也查不到它的剧情归属了。
+        # 角色剧情 + 全部衣装剧情一起删——衣装跟着角色消失，衣装剧情也必须一起退。
+        board = self.progress(profile)
+        stories_removed = board.drop_chara_stories(int(chara_id))
+        if stories_removed:
+            extra.add("state.userSectionList")
+            extra.add("state.userQuestBattleList")
+
         result = self.board("chara", profile).remove(
             chara_id, protected=self.PROTECTED_CHARA_IDS)
         for table in result.get("removed") or []:
@@ -5187,7 +5217,7 @@ class Editor:
         if "forces" in (result.get("peers") or {}):
             extra.add("state.userTotalForces")
         return {"charaId": chara_id, "removed": result.get("removed"),
-                "peers": result.get("peers")}
+                "stories": stories_removed, "peers": result.get("peers")}
     def _card_force_sum_by_uid(uid, cards):
         for row in cards or []:
             if str(row.get("id")) == str(uid):

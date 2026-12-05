@@ -184,7 +184,28 @@ class ProgressBoard:
 
     # 剧情自洽只管主线与支线。其余族（魔法少女剧情、衣装剧情、第三部、
     # 活动族…）各有独立生命周期，这里既不校验它们的合法性，也不改它们的行。
-    MANAGED_QUEST_TYPES = ("MAIN", "SUB")
+    # 由剧情自洽逻辑负责的族。
+    #
+    # 由剧情自洽逻辑**推导 cleared** 的族。
+    #
+    # 判据统一是「requiredQuestIds 全部通关」——这是游戏 settlement.js 的规则。
+    # 所以只有真正带 requiredQuestIds 的族才能进来：
+    #   MAIN / SUB       主线与支线（话级 DFS）
+    #   EVENT_S          养成活动：有 required，无门控，纯粹线性
+    #   TOWER            活动塔：有 required，无门控
+    #   DAILYTOWER       每日塔：有 required + 节内链式（openSection 193 条）
+    #   EXTERMINATION    歼灭战：节内链式 + 战斗全通
+    #
+    # 不在这里的：
+    #   BRANCH       门控是分支选择（alternative / itemId / OR），单独实现
+    #   GROUPBATTLE  没有 requiredQuestIds；胜负由族内自己的结算决定，
+    #                套「战斗全通」会得出与存档矛盾的结果（420341 就是反例：
+    #                存档里 cleared=False，但它的战斗是通关的）
+    #   WITCH        同上，没有 requiredQuestIds
+    #   CHARA/COSTUME 角色剧情 / 衣装剧情，by design 不参与主线自洽
+    MANAGED_QUEST_TYPES = (
+        "MAIN", "SUB", "EVENT_S", "TOWER", "DAILYTOWER", "EXTERMINATION",
+    )
 
     def manages(self, section_id):
         """这一节的 cleared / 前置链是否由剧情自洽逻辑负责。"""
@@ -203,6 +224,7 @@ class ProgressBoard:
         required = self.graph.quests_of_section(section_id)
         if required:
             return [int(q) for q in required]
+        # 没有 requiredQuestIds 的族（集团战 / 魔女战）用该节全部战斗当判据
         return [int(q) for q in self.graph.all_quests_of_section(section_id)]
 
     def _section_cleared_by_quests(self, section_id):
@@ -383,6 +405,108 @@ class ProgressBoard:
                 touched += 1
                 break           # 一次只开一场，通了下轮再开下一场
         return touched
+
+    # -------- 角色剧情 / 衣装剧情的门控
+    #
+    # 这两族和主线不同：canPlay 是动态的，由拥有关系与剧情进度决定。
+    # 游戏侧权威实现：battle.js characterSectionOpen()。
+    #
+    # 判定顺序（缺一不可）：
+    #   COSTUME: 拥有该角色 && 拥有该衣装
+    #   CHARA  : 拥有该角色
+    #            && 前置话通关（openSection）
+    #            && 羁绊点数 >= bondsPt
+    #            && 第 4 话还要 rank / magiaLevel / 前置第 3 话（魔女化身挑战）
+
+    def story_requirements(self, section_id):
+        """这一段剧情还缺哪些条件。返回 [{kind, need, ok, text}]。
+
+        规则（按操作员定的）：
+          - 角色剧情（CHARA）：**不做门控**。入口本身已经限定"必须先有这个角色"，
+            数据异常也不会崩游戏，玩家想怎么改就怎么改。
+          - 衣装剧情（COSTUME）：与"是否拥有该衣装"绑定。没有衣装不让编辑，
+            免得改出一堆玩家没衣服的剧情进度。
+
+        空列表 = 可以编辑。
+        """
+        node = self.graph.dep.section(section_id) or {}
+        story = (node.get("unlockedBy") or {}).get("characterStory") or {}
+        if story.get("family") != "COSTUME":
+            return []
+        chara_id = story.get("charaId")
+        live2d = str(story.get("live2dId"))
+        owned, worn = self._owned_appearance()
+        has = (chara_id is not None and int(chara_id) in owned
+               and (int(chara_id), live2d) in worn)
+        if has:
+            return []
+        return [{
+            "kind": "costume", "need": live2d, "ok": False,
+            "text": "拥有该衣装（%s）" % live2d,
+        }]
+
+    def story_open(self, section_id):
+        """这一段剧情现在能不能编辑。"""
+        return not self.story_requirements(section_id)
+
+    # -------- 删除角色 / 衣装时的连带回退
+    #
+    # 衣装剧情绑在「角色 + 衣装」上：删掉其中一个，对应的剧情段就没有存在依据了，
+    # 要连同战斗行一起删掉，否则会留下「有剧情进度但没有衣装」的孤儿行。
+
+    def costume_story_sections(self, chara_id, live2d_id=None):
+        """这个角色（或这一件衣装）名下的衣装剧情节。"""
+        out = []
+        for sid, entry in self.graph.dep.character_story_sections().items():
+            if entry.get("family") != "COSTUME":
+                continue
+            if int(entry.get("charaId") or 0) != int(chara_id):
+                continue
+            if live2d_id is not None and str(entry.get("live2dId")) != str(live2d_id):
+                continue
+            out.append(int(sid))
+        return sorted(out)
+
+    def chara_story_sections(self, chara_id):
+        """这个角色名下的角色剧情节（CHARA）。"""
+        out = []
+        for sid, entry in self.graph.dep.character_story_sections().items():
+            if entry.get("family") != "CHARA":
+                continue
+            if int(entry.get("charaId") or 0) != int(chara_id):
+                continue
+            out.append(int(sid))
+        return sorted(out)
+
+    def drop_story(self, section_id):
+        """删掉一段剧情：战斗行 + 小节行一并删，返回条数。"""
+        removed = 0
+        for qid in self.graph.all_quests_of_section(int(section_id)):
+            if self.store.remove(QUEST_TABLE, QUEST_KEY, int(qid)):
+                removed += 1
+        if self._drop_section(int(section_id)):
+            removed += 1
+        return removed
+
+    def drop_chara_stories(self, chara_id):
+        """删角色时连带清掉它的角色剧情与全部衣装剧情。
+
+        衣装会跟着角色一起消失，所以衣装剧情也必须一起退——否则会留下
+        「有衣装剧情进度，但角色和衣装都没了」的孤儿行。
+        """
+        removed = 0
+        for sid in self.chara_story_sections(chara_id):
+            removed += self.drop_story(sid)
+        for sid in self.costume_story_sections(chara_id):
+            removed += self.drop_story(sid)
+        return removed
+
+    def drop_costume_story(self, chara_id, live2d_id):
+        """删一件衣装时连带清掉它的衣装剧情。"""
+        removed = 0
+        for sid in self.costume_story_sections(chara_id, live2d_id):
+            removed += self.drop_story(sid)
+        return removed
 
     def fill_chapter(self, chapter_id):
         """整章通关时把本章还没通的话补齐。

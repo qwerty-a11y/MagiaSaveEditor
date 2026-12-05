@@ -781,6 +781,11 @@ def build(root, activity_data=None):
                 parent_sections = parent_node.get("sections") or []
                 if parent_sections:
                     deps.add(int(parent_sections[-1]))
+        # conditions.openSection 是节内链式门控（每日塔 / 歼灭战 / 角色剧情），
+        # 也是话与话之间的直接依赖，DFS 要沿它走。
+        open_section = (node["conditions"] or {}).get("openSection")
+        if open_section is not None:
+            deps.add(int(open_section))
         requires[sid] = sorted(deps)
 
     required_by = {}
