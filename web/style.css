@@ -986,3 +986,8 @@ button.bt-node.bt-need-choice.bt-need-item::after {
   font-size: 9px; line-height: 1; padding: 1px 3px; border-radius: 4px;
   font-weight: 700; color: #1a1410; background: #ffb44d;
 }
+
+
+/* 边线用 <path>：主线用 line，分支树用 path，两套都要有描边规则 */
+svg.lr-map-edges path { stroke: #3a3350; stroke-width: 3; fill: none; }
+svg.lr-map-edges path.on { stroke: #8f6bd6; }

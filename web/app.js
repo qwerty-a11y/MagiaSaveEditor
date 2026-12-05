@@ -7,6 +7,7 @@
     questTab: 'normal',
     branchPoint: null,
     evTab: 'overview',
+    branchPart: null,
     pieceFilter: { rank: '', type: '', limit: '', charaId: '', sort: '', order: 'desc', keyword: '' },
     itemsNav: { family: null, group: null }, open: {} };
 
@@ -4246,9 +4247,13 @@ function renderSectionDetail() {
       + 'L' + targetX + ' ' + endY;
   }
 
-  function branchTreeHtml(branch) {
+  function branchTreeHtml(branch, partNo) {
     if (!branch || !branch.points) { return ''; }
-    var nodes = Object.keys(branch.points).map(function (k) { return branch.points[k]; });
+    var all = Object.keys(branch.points).map(function (k) { return branch.points[k]; });
+    // 按分部过滤：不同分部在同一坐标各有节点，同时画会重叠
+    var nodes = (partNo == null) ? all
+      : all.filter(function (n) { return n.partNo === partNo; });
+    if (!nodes.length) { nodes = all; }
     if (!nodes.length) { return '<p class="small">这个活动没有剧情节点。</p>'; }
 
     var byPoint = {};
@@ -4574,12 +4579,30 @@ function renderSectionDetail() {
       }
 
       // ---- 剧情树（仅分支活动）
+      // 游戏按分部切换显示：同一个 (x,y) 在不同分部里各有节点，同时画会重叠。
+      // 所以这里也按分部切换，一部一张图。
       if (evTab === 'tree' && d.branch) {
+        var branchParts = (d.branch.parts || []).map(function (p) { return p.partNo; })
+          .filter(function (v) { return v != null; });
+        if (!branchParts.length) { branchParts = [null]; }
+        var activePart = S.branchPart;
+        if (branchParts.indexOf(activePart) < 0) { activePart = branchParts[0]; }
+
         html += '<section class="panel"><h2>剧情树 <span class="tag">'
-          + Object.keys(d.branch.points).length + ' 个节点</span></h2>'
-          + '<p class="small">节点位置与连线取自游戏数据（pointX / pointY / '
+          + Object.keys(d.branch.points).length + ' 个节点</span></h2>';
+        if (branchParts.length > 1) {
+          html += '<div class="row tabs">' + branchParts.map(function (pn) {
+            var partInfo = (d.branch.parts || []).filter(function (p) { return p.partNo === pn; })[0] || {};
+            return '<button class="mini' + (pn === activePart ? ' on' : '')
+              + '" data-bt-part="' + pn + '">' + esc(partInfo.name || ('第 ' + pn + ' 部'))
+              + ' (' + (partInfo.count || '—') + ')</button>';
+          }).join('') + '</div>';
+          html += '<p class="small">游戏里分部是分开的两张地图，同一坐标在不同部各有节点，'
+            + '所以这里也按部切换。</p>';
+        }
+        html += '<p class="small">节点位置与连线取自游戏数据（pointX / pointY / '
           + 'connectPointId）。悬停看条件，点击看详情。</p>'
-          + branchTreeHtml(d.branch) + '</section>';
+          + branchTreeHtml(d.branch, activePart) + '</section>';
       }
 
       // ---- 分支选择（仅分支活动）
@@ -4737,6 +4760,13 @@ function renderSectionDetail() {
 
       // ---- 分支活动：点节点看详情
       var eventId = d.branch ? d.branch.eventId : null;
+      $('main').querySelectorAll('[data-bt-part]').forEach(function (b) {
+        b.addEventListener('click', function () {
+          S.branchPart = Number(b.getAttribute('data-bt-part'));
+          S.branchPoint = null;
+          render();
+        });
+      });
       $('main').querySelectorAll('[data-ev-tab]').forEach(function (b) {
         b.addEventListener('click', function () {
           S.evTab = b.getAttribute('data-ev-tab');
