@@ -4620,7 +4620,86 @@ class Editor:
         }
         if entry.get("family") == "arena":
             payload["arena"] = self._arena_detail()
+        # 分支活动：剧情树 + 选项 + 条件 + 所需道具
+        if entry.get("eventId") is not None:
+            tree = self.branch_detail(int(entry.get("eventId")))
+            if tree is not None:
+                payload["branch"] = tree
         return payload
+
+    def branch_detail(self, event_id):
+        """分支活动的剧情树，供界面画图与编辑。
+
+        节点按 pointX / pointY 定位，连线来自 connectPointId。
+        每个节点给出三样东西：能不能打、缺什么条件、当前选择状态。
+        """
+        graph = self.chapter_graph
+        event = graph.branch_event(event_id)
+        if event is None:
+            return None
+        board = self.progress(self.profile)
+        branch = board.branch()
+        alternatives = branch.alternatives(event_id)
+        quest_rows = {int(r.get("questBattleId")): r
+                      for r in self.rows("userQuestBattleList")}
+        cleared = {qid for qid, row in quest_rows.items()
+                   if row.get("cleared") is True}
+
+        points = {}
+        for key, point in (event.get("points") or {}).items():
+            quest_id = int(key)
+            requirements = branch.branch_requirements(quest_id)
+            row = quest_rows.get(quest_id) or {}
+            points[str(quest_id)] = {
+                "questBattleId": quest_id,
+                "pointId": point.get("pointId"),
+                "partNo": point.get("partNo"),
+                "charaId": point.get("charaId"),
+                "title": point.get("title"),
+                "x": point.get("x"),
+                "y": point.get("y"),
+                "branch": point.get("branch"),
+                "hidden": point.get("hidden"),
+                "connects": point.get("connects") or [],
+                "operand": point.get("operand"),
+                "storyId": point.get("storyId"),
+                "storyTitle": point.get("storyTitle"),
+                "choices": point.get("choices") or [],
+                "conditionTexts": point.get("conditionTexts") or [],
+                "replay": point.get("replay"),
+                "present": bool(row),
+                "cleared": quest_id in cleared,
+                "open": branch.branch_open(quest_id),
+                "requirements": requirements,
+                "missing": [item for item in requirements if not item["ok"]],
+            }
+
+        # 需要哪些道具：分部门票 + 重打消耗，去重后带上当前持有量
+        items = {}
+        for part in event.get("parts") or []:
+            item_id = part.get("itemId")
+            if item_id:
+                items[item_id] = {"itemId": item_id, "use": "part",
+                                  "label": part.get("name"),
+                                  "quantity": part.get("count")}
+        for point in (event.get("points") or {}).values():
+            replay = point.get("replay") or {}
+            if replay.get("itemId"):
+                items[replay["itemId"]] = {
+                    "itemId": replay["itemId"], "use": "replay",
+                    "label": None, "quantity": replay.get("quantity"),
+                }
+        for item in items.values():
+            item["have"] = branch._item_quantity(item["itemId"])
+
+        return {
+            "eventId": event_id,
+            "name": event.get("name"),
+            "parts": event.get("parts") or [],
+            "alternatives": {str(k): v for k, v in alternatives.items()},
+            "points": points,
+            "items": sorted(items.values(), key=lambda x: x["itemId"]),
+        }
 
     def _tx_snapshot(self):
         """打开存档时的状态快照：重置类操作据此判断「哪些行是自己补出来的」。"""

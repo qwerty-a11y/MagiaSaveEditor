@@ -876,3 +876,37 @@ input[type=number] { -moz-appearance: textfield; appearance: textfield; }
 /* 危险操作按钮（删除角色等破坏性动作） */
 button.danger { border-color: #7a2b2b; color: #ff9a9a; }
 button.danger:hover { border-color: #ff6b6b; background: rgba(255, 107, 107, .12); }
+
+/* ---- 分支活动剧情树 ---- */
+.branchTree {
+  overflow: auto;
+  padding: 8px;
+  background: #fff;
+  border: 1px solid #dcdcdc;
+  border-radius: 6px;
+  max-height: 520px;
+}
+.branchTree svg { display: block; }
+.btEdge { stroke: #cfd6dd; stroke-width: 1.4; }
+.btEdge.done { stroke: #47a76a; stroke-width: 1.8; }
+.btGroup { cursor: pointer; }
+.btGroup:hover .btNode { stroke-width: 3; }
+.btNode { fill: #fff; stroke: #b9c2cb; stroke-width: 1.6; }
+.btNode.open { fill: #eaf4ff; stroke: #3f83d0; }
+.btNode.done { fill: #47a76a; stroke: #2f7a4d; }
+.btNode.locked { fill: #f2f3f5; stroke: #d7dade; opacity: .75; }
+.btNode.hidden { stroke-dasharray: 3 2; }
+.btBadge { font-size: 8px; fill: #8a6d1f; }
+.branchLegend {
+  display: flex; flex-wrap: wrap; gap: 12px; align-items: center;
+  margin-top: 8px; color: #667;
+}
+.branchLegend i { display: inline-block; width: 10px; height: 10px;
+  margin-right: 4px; vertical-align: -1px; border-radius: 50%; }
+.btDot.done { background: #47a76a; }
+.btDot.open { background: #eaf4ff; border: 1.6px solid #3f83d0; }
+.btDot.locked { background: #f2f3f5; border: 1.6px solid #d7dade; }
+.btDiamond { width: 9px; height: 9px; background: #fff; border: 1.6px solid #b9c2cb;
+  transform: rotate(45deg); border-radius: 0 !important; }
+.branchTree input.num { width: 84px; }
+
