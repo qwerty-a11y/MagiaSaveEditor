@@ -4178,7 +4178,11 @@ class Editor:
                 "changed": changed}
 
     def _op_branch_quest(self, profile, op, _force, extra):
-        """分支活动里单场战斗的通关状态。门控不满足时不许通关。"""
+        """分支活动里单场战斗的通关状态。
+
+        门控检查是分支活动特有的，状态写入走 ProgressBoard.set_quest，
+        和主线、活动关卡共用同一条路径（含「通关即三星」）。
+        """
         quest_id = op.get("questBattleId")
         if quest_id is None:
             raise ValidationError("需要 questBattleId", code="invalid_value")
@@ -4195,27 +4199,7 @@ class Editor:
                        if not item["ok"]]
             raise ValidationError("解锁条件未满足：" + "；".join(missing),
                                   code="branch_locked")
-        target = self._quest_row_or_create(profile, quest_id, op, extra)
-        base = "state.userQuestBattleList[questBattleId=%s]" % quest_id
-        target["cleared"] = cleared
-        extra.add(base + ".cleared")
-        # 通关即三星，和主线一致
-        for index, code in enumerate(graph.mission_codes(quest_id), start=1):
-            key = "missionStatus%d" % index
-            if not code:
-                if target.get(key) != MISSION_NONE:
-                    target[key] = MISSION_NONE
-                    extra.add("%s.%s" % (base, key))
-                continue
-            wanted = MISSION_CLEARED if cleared else MISSION_NOT_CLEAR
-            if target.get(key) != wanted:
-                target[key] = wanted
-                extra.add("%s.%s" % (base, key))
-        if "clearCount" in target:
-            wanted_count = max(1, int(target.get("clearCount") or 0)) if cleared else 0
-            if int(target.get("clearCount") or 0) != wanted_count:
-                target["clearCount"] = wanted_count
-                extra.add(base + ".clearCount")
+        board.set_quest(int(quest_id), cleared=cleared, create=cleared)
         extra.add("state.userSectionList")
         extra.add("state.userQuestBattleList")
         return {"questBattleId": quest_id, "eventId": event_id,
@@ -4883,7 +4867,8 @@ class Editor:
     def _op_event_questSet(self, profile, op, _force, extra):
         """单个战斗：通关状态、通关次数、奖励领取、三个任务条件。
 
-        只翻存档已有行或按需建行；不写 missionStatus 以外的字段。
+        状态写入统一走 ProgressBoard.set_quest —— 它是战斗行的唯一写入口，
+        「通关即三星」的规则在那里，这里不再自己写一遍。
         """
         key = op.get("key")
         quest_id = _int(op.get("questBattleId"), "questBattleId", 1, 2 ** 31 - 1)
@@ -4893,50 +4878,42 @@ class Editor:
         if entry is not None and quest_id not in {q.get("id") for q in entry.get("quests") or []}:
             raise ValidationError("%s 里没有战斗 %d" % (key, quest_id), code="invalid_value")
 
-        row = self._event_ensure_battle(profile, quest_id, extra)
-        stamp = self.stamp()
-        changed = []
-        if "cleared" in op:
-            value = bool(op.get("cleared"))
-            if bool(row.get("cleared")) != value:
-                row["cleared"] = value
-                if value:
-                    row["clearCount"] = max(1, int(row.get("clearCount") or 0))
-                    row["firstClearedAt"] = row.get("firstClearedAt") or stamp
-                    row["lastClearedAt"] = stamp
-                changed.append("cleared")
-        if "clearCount" in op:
-            count = _int(op.get("clearCount"), "clearCount", 0, 999999)
-            if int(row.get("clearCount") or 0) != count:
-                row["clearCount"] = count
-                if count and not row.get("cleared"):
-                    row["cleared"] = True
-                    row["firstClearedAt"] = row.get("firstClearedAt") or stamp
-                    row["lastClearedAt"] = stamp
-                changed.append("clearCount")
-        if "rewardDone" in op:
-            value = bool(op.get("rewardDone"))
-            if bool(row.get("rewardDone")) != value:
-                row["rewardDone"] = value
-                changed.append("rewardDone")
+        board = self.progress(profile)
+        if board.quest(quest_id) is None:
+            board.set_quest(quest_id, cleared=False, create=True)
+            extra.add("state.userQuestBattleList")
+
+        cleared = bool(op["cleared"]) if "cleared" in op else None
+        count = _int(op.get("clearCount"), "clearCount", 0, 999999) \
+            if "clearCount" in op else None
+        reward = bool(op["rewardDone"]) if "rewardDone" in op else None
         missions = op.get("missions")
         if isinstance(missions, list):
             if len(missions) != 3:
                 raise ValidationError("missions 需要 3 项", code="invalid_value")
-            for index, status in enumerate(missions, start=1):
+            checked = []
+            for status in missions:
                 if status is None:
+                    checked.append(None)
                     continue
                 value = str(status).upper()
                 if value not in ("CLEARED", "NON_CLEAR", "NONE"):
                     raise ValidationError("任务状态只能是 CLEARED / NON_CLEAR / NONE",
                                           code="invalid_value")
-                field = "missionStatus%d" % index
-                if row.get(field) != value:
-                    row[field] = value
-                    changed.append(field)
-        if changed:
-            extra.add("state.userQuestBattleList")
-        return {"questBattleId": quest_id, "changed": changed}
+                checked.append(value)
+            missions = checked
+        else:
+            missions = None
+
+        board.set_quest(quest_id, cleared=cleared, clear_count=count,
+                        reward_done=reward, missions=missions)
+        # 通关次数>0 也要算通关（游戏里打过至少一次就是已通）
+        if count and cleared is None:
+            row = board.quest(quest_id) or {}
+            if row.get("cleared") is not True:
+                board.set_quest(quest_id, cleared=True)
+        extra.add("state.userQuestBattleList")
+        return {"questBattleId": quest_id, "changed": []}
 
     def _op_event_sectionSet(self, profile, op, _force, extra):
         """单个剧情小节：通关状态与可挑战状态。"""

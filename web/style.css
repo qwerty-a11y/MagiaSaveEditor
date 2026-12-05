@@ -1015,3 +1015,46 @@ svg.lr-map-edges path.on { stroke: #8f6bd6; }
   border-top: 3px solid #3a3350; margin-right: 5px;
 }
 .branchLegend { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; margin-top: 8px; }
+
+
+/* ---- 剧情树左右分栏：左图右详情，点节点不用滚动 ---- */
+.btSplit { display: flex; gap: 12px; align-items: flex-start; }
+.btSplitTree { flex: 1 1 auto; min-width: 0; }
+.btSplitSide {
+  flex: 0 0 300px; position: sticky; top: 8px;
+  max-height: calc(100vh - 160px); overflow: auto;
+  border: 1px solid var(--line); border-radius: 10px; background: #16121f;
+  padding: 10px 12px; font-size: 12px;
+}
+.btSplitSide:empty { display: none; }
+.btSplitSide:empty + * { }
+@media (max-width: 900px) {
+  .btSplit { flex-direction: column; }
+  .btSplitSide { flex: 1 1 auto; position: static; width: 100%; max-height: none; }
+}
+.btSide-head { border-bottom: 1px solid var(--line); padding-bottom: 8px; margin-bottom: 8px; }
+.btSide-title { font-size: 14px; font-weight: 700; }
+.btSide-sub { font-size: 11px; color: var(--muted); margin-top: 2px; }
+.btSide-state { margin-top: 6px; font-size: 11px; font-weight: 600; }
+.btSide-state.is-clear { color: #d9c2ff; }
+.btSide-state.is-open { color: #9fe6c4; }
+.btSide-state.is-locked { color: var(--muted); }
+.btSide-block { margin-bottom: 10px; }
+.btSide-label { font-size: 11px; color: #ffd479; font-weight: 700; margin-bottom: 4px; }
+.btChoiceItem {
+  display: flex; align-items: center; gap: 6px; padding: 3px 0;
+  border-bottom: 1px dashed rgba(255,255,255,.06);
+}
+.btChoiceItem.on { color: #9fe6c4; }
+.btChoiceNo {
+  flex: none; min-width: 16px; text-align: center; font-size: 10px;
+  background: rgba(255,255,255,.1); border-radius: 4px; padding: 1px 3px;
+}
+.btChoiceText { flex: 1 1 auto; }
+.btCondList { margin: 0; padding-left: 16px; line-height: 1.6; }
+.btReqRow { display: flex; gap: 6px; align-items: flex-start; padding: 3px 0; }
+.btReqRow.ok .btReqIcon { color: #63d6a0; }
+.btReqRow:not(.ok) .btReqIcon { color: #ff7b7b; }
+.btReqIcon { flex: none; font-weight: 700; }
+.btReqText { flex: 1 1 auto; line-height: 1.5; }
+.btSide-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 10px; }

@@ -278,7 +278,9 @@
 
   // ------------------------------------------------------------ 编辑
 
-  function edit(ops) {
+  // onDone: 局部刷新回调。给了它就只更新那一块，不整页重绘——
+  // 整页重绘会把树状图的滚动位置和 details 展开状态一起冲掉。
+  function edit(ops, onDone) {
     if (S.busy) { return Promise.resolve(false); }
     S.busy = true;
     return api('/api/edit', { ops: ops }).then(function (result) {
@@ -290,7 +292,11 @@
       if (result.challengeRows) { extras.push('活动任务 ' + result.challengeRows + ' 条'); }
       toast('已应用 ' + result.changed.length + ' 处改动'
         + (extras.length ? '（含 ' + extras.join('、') + '）' : '') + '（未落盘）', 'ok');
-      return refreshStatus().then(function () { render(); return true; });
+      return refreshStatus().then(function () {
+        if (typeof onDone === 'function') { return onDone(result).then ? onDone(result).then(function () { return true; }) : (onDone(result), true); }
+        render();
+        return true;
+      });
     }).catch(function (error) {
       S.busy = false;
       fail(error);
@@ -4247,6 +4253,84 @@ function renderSectionDetail() {
       + 'L' + targetX + ' ' + endY;
   }
 
+  // ---- 局部刷新：只重画剧情树这一块，保留滚动位置与展开状态
+  //
+  // 整页 render() 会重建 innerHTML，树的滚动位置和 details 的展开状态都会丢。
+  // 这里先记下树的 scrollLeft/scrollTop，换完内容再写回去。
+
+  function refreshEventTree() {
+    var scroller = $('main').querySelector('.lr-map-scroll');
+    var scrollLeft = scroller ? scroller.scrollLeft : 0;
+    var scrollTop = scroller ? scroller.scrollTop : 0;
+    var sideScroll = 0;
+    var side = $('main').querySelector('.btSplitSide');
+    if (side) { sideScroll = side.scrollTop; }
+    var keepPoint = S.branchPoint;
+
+    return api('/api/view/event?key=' + encodeURIComponent(S.eventSel)).then(function (d) {
+      if (!d.branch) { return; }
+      var host = $('main').querySelector('[data-bt-host]');
+      if (host) {
+        var treeOnly = { branch: d.branch };
+        host.innerHTML = branchTreeHtml(d.branch, S.branchPart);
+        bindBranchTreeNodes(d.branch);
+      }
+      // 侧栏跟着更新（条件可能变了）
+      var sideHost = $('main').querySelector('[data-bt-side]');
+      if (sideHost) {
+        sideHost.innerHTML = keepPoint ? branchPointHtml(d.branch, keepPoint) : '';
+        bindBranchSideButtons(d.branch);
+      }
+      // 还原滚动
+      var newScroller = $('main').querySelector('.lr-map-scroll');
+      if (newScroller) {
+        newScroller.scrollLeft = scrollLeft;
+        newScroller.scrollTop = scrollTop;
+      }
+      var newSide = $('main').querySelector('.btSplitSide');
+      if (newSide) { newSide.scrollTop = sideScroll; }
+    });
+  }
+
+  // 树上的节点点击（局部刷新后要重新绑）
+  function bindBranchTreeNodes(branch) {
+    $('main').querySelectorAll('[data-bt-node]').forEach(function (g) {
+      if (g.dataset.bound) { return; }
+      g.dataset.bound = '1';
+      g.addEventListener('click', function () {
+        S.branchPoint = Number(g.getAttribute('data-bt-node'));
+        var side = $('main').querySelector('[data-bt-side]');
+        if (side) {
+          side.innerHTML = branchPointHtml(branch, S.branchPoint);
+          bindBranchSideButtons(branch);
+        }
+      });
+    });
+  }
+
+  // 侧栏里的按钮（局部刷新后要重新绑）
+  function bindBranchSideButtons(branch) {
+    $('main').querySelectorAll('[data-bt-quest]').forEach(function (b) {
+      if (b.dataset.bound) { return; }
+      b.dataset.bound = '1';
+      b.addEventListener('click', function () {
+        edit([{ op: 'branch.quest',
+                questBattleId: Number(b.getAttribute('data-bt-quest')),
+                cleared: b.getAttribute('data-bt-value') === '1' }],
+             function () { return refreshEventTree(); });
+      });
+    });
+    $('main').querySelectorAll('[data-bt-close]').forEach(function (b) {
+      if (b.dataset.bound) { return; }
+      b.dataset.bound = '1';
+      b.addEventListener('click', function () {
+        S.branchPoint = null;
+        var side = $('main').querySelector('[data-bt-side]');
+        if (side) { side.innerHTML = ''; }
+      });
+    });
+  }
+
   function activityItemsHtml(items) {
     if (!items || !items.length) {
       return '<section class="panel"><h2>活动道具</h2>'
@@ -4408,7 +4492,9 @@ function renderSectionDetail() {
 
     groups.forEach(function (g, index) {
       var label = (g.storyTitle ? g.storyTitle + ' · ' : '') + (g.title || '');
-      html += '<details class="tree" data-key="btChoice' + index + '">'
+      var isFirst = index === 0;
+      html += '<details class="tree" data-key="btChoice' + esc(g.key) + '"'
+        + openState('eventChoice', g.key, isFirst) + '>'
         + '<summary><b>' + esc(label || ('#' + g.questBattleId)) + '</b> '
         + '<span class="small">选项 ' + g.choices.length
         + (g.chosen.length ? ' · 已选 ' + g.chosen.length : ' · 未选')
@@ -4460,44 +4546,63 @@ function renderSectionDetail() {
   function branchPointHtml(branch, questId) {
     var n = branch.points[String(questId)];
     if (!n) { return ''; }
-    var html = '<section class="panel bt-detail"><h2>' + esc(n.storyTitle || '剧情')
-      + (n.title ? ' · ' + esc(n.title) : '')
-      + ' <span class="tag">#' + n.questBattleId + '</span>'
-      + '<span class="spacer"></span><span class="small">'
-      + (n.cleared ? '已通关' : n.open ? '可打' : '未解锁') + '</span></h2>';
+    var statusText = n.cleared ? '已通关' : n.open ? '可打' : '未解锁';
+    var html = '<div class="btSide-head">'
+      + '<div class="btSide-title">' + esc(n.storyTitle || n.sectionTitle || ('#' + n.questBattleId)) + '</div>'
+      + '<div class="btSide-sub">' + esc(n.title || '') + ' <span class="tag">#' + n.questBattleId + '</span></div>'
+      + '<div class="btSide-state ' + (n.cleared ? 'is-clear' : n.open ? 'is-open' : 'is-locked') + '">'
+      + esc(statusText) + '</div></div>';
+
     if (n.choices && n.choices.length) {
-      html += '<div class="kvList"><div class="kv"><span>选项</span><strong>'
-        + n.choices.map(function (c) {
-            return esc(c.alternativeId + '. ' + (c.text || '—'));
-          }).join(' ／ ')
-        + '</strong></div></div>';
-    }
-    if (n.conditionTexts && n.conditionTexts.length) {
-      html += '<p class="small">游戏内条件说明：' + n.conditionTexts.map(esc).join('；') + '</p>';
-    }
-    if (n.requirements && n.requirements.length) {
-      html += '<table class="miniTable"><thead><tr><th>条件</th><th>要求</th>'
-        + '<th>当前</th><th>状态</th></tr></thead><tbody>';
-      n.requirements.forEach(function (r) {
-        html += '<tr><td>' + esc(branchKindLabel(r.kind)) + '</td>'
-          + '<td class="small">' + esc(r.kind === 'item' ? r.need : '—') + '</td>'
-          + '<td class="small">' + esc(r.kind === 'item' ? r.have : (r.ok ? '已满足' : '未满足')) + '</td>'
-          + '<td>' + (r.ok ? '<span class="tag ok">✓</span>' : '<span class="tag warn">✗</span>')
-          + '</td></tr>';
+      html += '<div class="btSide-block"><div class="btSide-label">这里的选项</div>';
+      n.choices.forEach(function (c) {
+        var on = (branch.alternatives[String(c.alternativeId)] || 0) > 0;
+        html += '<div class="btChoiceItem' + (on ? ' on' : '') + '">'
+          + '<span class="btChoiceNo">' + c.alternativeId + '</span>'
+          + '<span class="btChoiceText">' + esc(c.text || '（无文本）') + '</span>'
+          + (on ? '<span class="tag ok">已选</span>' : '')
+          + '</div>';
       });
-      html += '</tbody></table>';
+      html += '</div>';
     }
+
+    if (n.conditionTexts && n.conditionTexts.length) {
+      html += '<div class="btSide-block"><div class="btSide-label">游戏内条件说明</div>'
+        + '<ul class="btCondList">' + n.conditionTexts.map(function (t) {
+            return '<li>' + esc(t) + '</li>';
+          }).join('') + '</ul></div>';
+    }
+
+    if (n.requirements && n.requirements.length) {
+      html += '<div class="btSide-block"><div class="btSide-label">解锁条件</div>';
+      n.requirements.forEach(function (r) {
+        html += '<div class="btReqRow' + (r.ok ? ' ok' : '') + '">'
+          + '<span class="btReqIcon">' + (r.ok ? '✓' : '✗') + '</span>'
+          + '<span class="btReqText">' + esc(r.text) + '</span>'
+          + '</div>';
+      });
+      html += '</div>';
+    } else {
+      html += '<div class="btSide-block"><div class="btSide-label">解锁条件</div>'
+        + '<div class="btReqRow ok"><span class="btReqIcon">✓</span>'
+        + '<span class="btReqText">没有前置条件</span></div></div>';
+    }
+
     if (n.replay) {
-      html += '<p class="small">重打需要「' + esc(n.replay.itemId || '')
-        + '」×' + esc(n.replay.quantity == null ? '?' : n.replay.quantity) + '</p>';
+      html += '<div class="btSide-block"><div class="btSide-label">重打消耗</div>'
+        + '<div class="btReqText">' + esc(n.replay.itemId || '') + ' ×'
+        + esc(n.replay.quantity == null ? '?' : n.replay.quantity) + '</div></div>';
     }
-    html += '<div class="row">'
+
+    html += '<div class="btSide-actions">'
       + '<button class="mini" data-bt-quest="' + n.questBattleId + '" data-bt-value="1"'
       + (n.open || n.cleared ? '' : ' disabled') + '>设为通关</button>'
       + '<button class="mini" data-bt-quest="' + n.questBattleId + '" data-bt-value="0"'
       + (n.cleared ? '' : ' disabled') + '>回退</button>'
-      + '<button class="mini" data-bt-close>收起</button>'
-      + '</div></section>';
+      + '<button class="mini" data-bt-close>关闭</button>'
+      + '</div>';
+    html += '<p class="small btSide-note">通关会连带把这一话之前的依赖一起补齐；'
+      + '门控不满足时按钮不可用，具体缺什么写在上面的条件里。</p>';
     return html;
   }
 
@@ -4608,11 +4713,10 @@ function renderSectionDetail() {
       if (d.groups.length) {
         evTabs.push({ id: 'groups', label: '分组 (' + d.groups.length + ')' });
       }
-      if (d.quests.length) {
-        evTabs.push({ id: 'quests', label: '关卡 (' + d.quests.length + ')' });
-      }
-      if (d.sections.length) {
-        evTabs.push({ id: 'sections', label: '剧情小节 (' + d.sections.length + ')' });
+      // 分支活动的关卡与剧情只在剧情树里改——树上有解锁门控，
+      // 单独开一张表就等于绕开门控。非分支活动才需要关卡列表。
+      if (!d.branch && (d.quests.length || d.sections.length)) {
+        evTabs.push({ id: 'quests', label: '关卡与剧情 (' + d.quests.length + ')' });
       }
       if (d.arena) {
         evTabs.push({ id: 'arena', label: '竞技场' });
@@ -4670,9 +4774,12 @@ function renderSectionDetail() {
           html += '<p class="small">游戏里分部是分开的两张地图，同一坐标在不同部各有节点，'
             + '所以这里也按部切换。</p>';
         }
-        html += '<p class="small">节点位置与连线取自游戏数据（pointX / pointY / '
-          + 'connectPointId）。悬停看条件，点击看详情。</p>'
-          + branchTreeHtml(d.branch, activePart) + '</section>';
+        html += '<p class="small">点节点看右侧详情，不必滚动。'
+          + '节点位置与连线取自游戏数据（pointX / pointY / connectPointId）。</p>';
+        html += '<div class="btSplit">'
+          + '<div class="btSplitTree">' + branchTreeHtml(d.branch, activePart) + '</div>'
+          + '<div class="btSplitSide" data-bt-side></div>'
+          + '</div></section>';
       }
 
       // ---- 分支选择（仅分支活动）
@@ -4698,21 +4805,9 @@ function renderSectionDetail() {
           + '</section>';
       }
 
-      // ---- 关卡
-      if (evTab === 'quests') {
-        html += '<section class="panel"><h2>关卡 <span class="small">'
-          + d.quests.length + '</span></h2>'
-          + eventQuestTable(d.key, d.quests) + '</section>';
-      }
-
-      // ---- 剧情小节
-      if (evTab === 'sections' && d.sections.length) {
-        html += '<section class="panel"><h2>剧情小节 <span class="small">'
-          + d.sections.length + '</span></h2>'
-          + '<table class="miniTable"><thead><tr><th>剧情小节</th><th>状态</th>'
-          + '<th>可玩</th><th>操作</th></tr></thead><tbody>'
-          + d.sections.map(function (s) { return eventSectionRow(d.key, s); }).join('')
-          + '</tbody></table></section>';
+      // ---- 关卡与剧情（同一条链路：小节=容器，关卡=进度；一起调）
+      if (evTab === 'quests' && !d.branch) {
+        html += eventQuestSectionHtml(d.key, d.sections, d.quests);
       }
 
       // ---- 未归类战斗
@@ -4844,28 +4939,20 @@ function renderSectionDetail() {
           render();
         });
       });
-      $('main').querySelectorAll('[data-bt-node]').forEach(function (g) {
-        g.addEventListener('click', function () {
-          S.branchPoint = Number(g.getAttribute('data-bt-node'));
-          render();
-        });
-      });
+      bindBranchTreeNodes(d.branch);
       // 选分支
       $('main').querySelectorAll('[data-bt-choice]').forEach(function (b) {
         b.addEventListener('click', function () {
+          // 只刷新这一块：整页重绘会把展开状态和滚动位置都冲掉
+          var holder = b.closest('[data-ev-choice-body]');
           edit([{ op: 'branch.choice', eventId: eventId,
                   alternativeId: Number(b.getAttribute('data-bt-choice')),
-                  cleared: b.getAttribute('data-bt-value') === '1' }]);
+                  cleared: b.getAttribute('data-bt-value') === '1' }],
+               function () { refreshChoiceBody(holder); });
         });
       });
       // 单节点通关 / 回退
-      $('main').querySelectorAll('[data-bt-quest]').forEach(function (b) {
-        b.addEventListener('click', function () {
-          edit([{ op: 'branch.quest',
-                  questBattleId: Number(b.getAttribute('data-bt-quest')),
-                  cleared: b.getAttribute('data-bt-value') === '1' }]);
-        });
-      });
+      bindBranchSideButtons(d.branch);
       // 活动道具数量（所有活动都有）
       $('main').querySelectorAll('[data-ai-item]').forEach(function (input) {
         function commitActivityItem() {
@@ -4892,32 +4979,10 @@ function renderSectionDetail() {
           if (ev.key === 'Enter') { commit(); }
         });
       });
-      // 选中节点的详情面板
+      // 首次渲染时若已选中节点，把侧栏填上（后续点击走局部刷新）
       if (d.branch && S.branchPoint) {
-        var detail = branchPointHtml(d.branch, S.branchPoint);
-        if (detail) {
-          var host = $('main').querySelector('[data-bt-host]');
-          if (host && host.parentNode) {
-            host.parentNode.insertAdjacentHTML('beforeend', detail);
-            var back = $('main').querySelector('[data-bt-close]');
-            if (back) {
-              back.addEventListener('click', function () {
-                S.branchPoint = null;
-                render();
-              });
-            }
-            // 新插入的按钮要重新绑定
-            $('main').querySelectorAll('[data-bt-quest]').forEach(function (b) {
-              if (b.dataset.bound) { return; }
-              b.dataset.bound = '1';
-              b.addEventListener('click', function () {
-                edit([{ op: 'branch.quest',
-                        questBattleId: Number(b.getAttribute('data-bt-quest')),
-                        cleared: b.getAttribute('data-bt-value') === '1' }]);
-              });
-            });
-          }
-        }
+        var sideHost = $('main').querySelector('[data-bt-side]');
+        if (sideHost) { sideHost.innerHTML = branchPointHtml(d.branch, S.branchPoint); }
       }
       $('main').querySelectorAll('[data-ev-group]').forEach(function (b) {
         b.addEventListener('click', function (event) {
