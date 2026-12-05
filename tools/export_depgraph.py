@@ -825,7 +825,14 @@ def build(root, activity_data=None, scenario_dir=None):
         edges += len(node["unlocks"]["chapters"])
 
     # --------------------------------------------------------- 分支活动剧情树
-    branch = build_branch_section(root, scenario_dir, id_of)
+    # 关卡标题：分支活动的节点没有 storyId 时（15 个），用所属小节的标题顶上
+    section_titles = {}
+    for key, node in quests.items():
+        sid = node.get("sectionId")
+        if sid is None:
+            continue
+        section_titles[str(key)] = (sections.get(str(sid)) or {}).get("title")
+    branch = build_branch_section(root, scenario_dir, id_of, section_titles)
     # point 与 section 的对应：一个 point 就是一场战斗，战斗属于某个小节
     for event in branch.values():
         for quest_id, point in event["points"].items():

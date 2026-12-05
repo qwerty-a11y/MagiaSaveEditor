@@ -991,3 +991,27 @@ button.bt-node.bt-need-choice.bt-need-item::after {
 /* 边线用 <path>：主线用 line，分支树用 path，两套都要有描边规则 */
 svg.lr-map-edges path { stroke: #3a3350; stroke-width: 3; fill: none; }
 svg.lr-map-edges path.on { stroke: #8f6bd6; }
+
+
+/* ---- 图例：与节点实际外观一一对应 ---- */
+.bt-wrap { position: relative; }
+.btSwatch {
+  display: inline-block; width: 26px; height: 16px; border-radius: 4px;
+  vertical-align: -3px; margin-right: 5px; border: 2px solid #4b4166; background: #1d1830;
+}
+.btSwatch.bt-sw-clear { border-color: #b46cff; background: #2a1f45; }
+.btSwatch.bt-sw-new { border-color: #63d6a0; border-style: dashed; }
+.btSwatch.bt-sw-locked { opacity: .55; }
+.btSwatch.bt-sw-branch { border-width: 3px; }
+.btSwatch.bt-sw-hidden { border-style: dotted; }
+.btTag {
+  display: inline-block; font-size: 10px; line-height: 1; padding: 1px 3px;
+  border-radius: 4px; font-weight: 700; color: #1a1410; margin-right: 4px;
+}
+.btTag.btTagChoice { background: #6fc3ff; }
+.btTag.btTagItem { background: #ffb44d; }
+.btEdgeSample {
+  display: inline-block; width: 22px; height: 0; vertical-align: 3px;
+  border-top: 3px solid #3a3350; margin-right: 5px;
+}
+.branchLegend { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; margin-top: 8px; }

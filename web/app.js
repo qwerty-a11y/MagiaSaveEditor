@@ -4247,6 +4247,32 @@ function renderSectionDetail() {
       + 'L' + targetX + ' ' + endY;
   }
 
+  function activityItemsHtml(items) {
+    if (!items || !items.length) {
+      return '<section class="panel"><h2>活动道具</h2>'
+        + '<p class="small">这个活动在数据里没有关联道具。</p></section>';
+    }
+    var html = '<section class="panel"><h2>活动道具 <span class="tag">'
+      + items.length + ' 种</span></h2>'
+      + '<p class="small">改数量即时生效。活动道具通常是兑换券、奖章、钥匙与角色碎片，'
+      + '既是活动门票也是兑换素材。</p>'
+      + '<table class="miniTable"><thead><tr><th>道具</th><th>分类</th>'
+      + '<th>说明</th><th>当前持有</th></tr></thead><tbody>';
+    items.forEach(function (item) {
+      var icon = item.icon
+        ? '<img class="itemIcon" src="' + esc(item.icon) + '" alt="">'
+        : '<span class="itemIcon itemIconNone" title="游戏数据里没有这张图"></span>';
+      html += '<tr><td><div class="itemCell">' + icon
+        + '<span>' + esc(item.name || item.itemId) + '</span></div></td>'
+        + '<td class="small">' + esc(item.family || '—') + '</td>'
+        + '<td class="small">' + esc(item.desc || '—') + '</td>'
+        + '<td><input class="num" type="number" min="0" data-ai-item="'
+        + esc(item.itemId) + '" value="' + esc(item.have) + '">'
+        + ' <span class="small">' + esc(item.unit || '') + '</span></td></tr>';
+    });
+    return html + '</tbody></table></section>';
+  }
+
   function branchTreeHtml(branch, partNo) {
     if (!branch || !branch.points) { return ''; }
     var all = Object.keys(branch.points).map(function (k) { return branch.points[k]; });
@@ -4278,7 +4304,8 @@ function renderSectionDetail() {
       });
     });
 
-    var html = '<div class="lr-map-scroll"><div class="lr-map-canvas bt-canvas" style="width:'
+    var html = '<div class="bt-wrap" data-bt-host>'
+      + '<div class="lr-map-scroll"><div class="lr-map-canvas bt-canvas" style="width:'
       + maxX + 'px;height:' + maxY + 'px">'
       + '<svg class="lr-map-edges" width="' + maxX + '" height="' + maxY + '">' + edges + '</svg>';
 
@@ -4291,28 +4318,34 @@ function renderSectionDetail() {
       if (n.branch) { cls += ' bt-branch'; }
       if (n.hidden) { cls += ' bt-hidden'; }
       var status = n.cleared ? '已通关' : (n.open ? '可打' : '未解锁');
+      var head = n.storyTitle || n.sectionTitle || '';
+      if (!head) { head = '#' + n.questBattleId; }
       html += '<button type="button" class="' + cls + '" data-bt-node="' + esc(n.questBattleId)
         + '" style="left:' + btLeft(n) + 'px;top:' + btTop(n) + 'px" title="'
         + esc(branchNodeTitle(n)) + '">'
-        + '<span class="bt-node-head">' + esc(n.storyTitle || ('#' + n.questBattleId)) + '</span>'
+        + '<span class="bt-node-head">' + esc(head) + '</span>'
         + '<span class="bt-node-body">' + esc(n.title || '') + '</span>'
         + '<span class="bt-node-status">' + esc(status) + '</span>'
         + '</button>';
     });
     html += '</div></div>';
+    // 图例：跟节点实际外观一一对应，不要画了不存在的形状
     html += '<div class="branchLegend small">'
-      + '<span><i class="btDot done"></i>已通关</span>'
-      + '<span><i class="btDot open"></i>可打</span>'
-      + '<span><i class="btDot locked"></i>未解锁</span>'
-      + '<span><i class="btDiamond"></i>分支选择点</span>'
-      + '<span>角标「选」= 需选分支，「道」= 需道具</span>'
+      + '<span><i class="btSwatch bt-sw-clear"></i>已通关（紫框实底）</span>'
+      + '<span><i class="btSwatch bt-sw-new"></i>可打（绿框虚线）</span>'
+      + '<span><i class="btSwatch bt-sw-locked"></i>未解锁（灰暗）</span>'
+      + '<span><i class="btSwatch bt-sw-branch"></i>分支选择点（粗框）</span>'
+      + '<span><i class="btSwatch bt-sw-hidden"></i>隐藏节点（点线框）</span>'
+      + '<span><b class="btTag btTagChoice">选</b>需选分支</span>'
+      + '<span><b class="btTag btTagItem">道</b>需道具</span>'
+      + '<span><i class="btEdgeSample"></i>前置连线（已通行为紫色）</span>'
       + '</div>';
     return html;
   }
 
   function branchNodeTitle(n) {
     var parts = [];
-    parts.push((n.storyTitle || '') + (n.title ? ' ' + n.title : '') + ' (#' + n.questBattleId + ')');
+    parts.push((n.storyTitle || n.sectionTitle || '') + (n.title ? ' ' + n.title : '') + ' (#' + n.questBattleId + ')');
     parts.push(n.cleared ? '已通关' : (n.open ? '可打' : '未解锁'));
     if (n.choices && n.choices.length) {
       parts.push('选项：' + n.choices.map(function (c) {
@@ -4325,42 +4358,79 @@ function renderSectionDetail() {
     return parts.join('\n');
   }
 
+  // 分支选择：按剧情节点分组，每组是一处做选择的地方。
+  // 一个 storyId 对应剧情里的一次选择，选项编号在各组之间是连续的但含义独立。
   function branchChoicesHtml(branch) {
     if (!branch) { return ''; }
-    var byAlt = {};
+    var groups = [];
+    var byStory = {};
     Object.keys(branch.points).forEach(function (k) {
       var n = branch.points[k];
-      (n.choices || []).forEach(function (c) {
-        if (!byAlt[c.alternativeId]) {
-          byAlt[c.alternativeId] = { id: c.alternativeId, text: c.text, nodes: [] };
+      if (!n.choices || !n.choices.length) { return; }
+      var key = n.storyId || ('q' + n.questBattleId);
+      if (!byStory[key]) {
+        byStory[key] = {
+          key: key,
+          storyId: n.storyId,
+          storyTitle: n.storyTitle,
+          questBattleId: n.questBattleId,
+          partNo: n.partNo,
+          title: n.title,
+          choices: [],
+          chosen: [],
+        };
+        groups.push(byStory[key]);
+      }
+      var grp = byStory[key];
+      n.choices.forEach(function (c) {
+        if (!grp.choices.some(function (x) { return x.id === c.alternativeId; })) {
+          grp.choices.push({ id: c.alternativeId, text: c.text });
         }
-        if (c.text) { byAlt[c.alternativeId].text = c.text; }
-        byAlt[c.alternativeId].nodes.push(n.questBattleId);
+        if ((branch.alternatives[String(c.alternativeId)] || 0) > 0
+            && grp.chosen.indexOf(c.alternativeId) < 0) {
+          grp.chosen.push(c.alternativeId);
+        }
       });
     });
-    var alts = Object.keys(byAlt).map(function (k) { return byAlt[k]; })
-      .sort(function (a, b) { return a.id - b.id; });
-    if (!alts.length) {
+    if (!groups.length) {
       return '<section class="panel"><h2>分支选择</h2>'
-        + '<p class="small">这个活动没有选项分支——它的门控是道具与前置关卡。</p></section>';
+        + '<p class="small">这个活动没有选项分支，它的门控是道具与前置关卡。</p></section>';
     }
-    var html = '<section class="panel"><h2>分支选择 <span class="tag">'
-      + alts.length + ' 个</span></h2>'
-      + '<p class="small">「选中」记录该分支已选，「撤销」清零。游戏里选定后可以花道具重选，'
-      + '所以历史选择会保留——两个分支都算选过。</p>'
-      + '<table class="miniTable"><thead><tr><th>选项</th><th>内容</th>'
-      + '<th>状态</th><th>操作</th></tr></thead><tbody>';
-    alts.forEach(function (a) {
-      var chosen = (branch.alternatives[String(a.id)] || 0) > 0;
-      html += '<tr><td class="num">' + a.id + '</td>'
-        + '<td>' + esc(a.text || '（剧情脚本里没有这条选项的文本）') + '</td>'
-        + '<td>' + (chosen ? '<span class="tag ok">已选</span>'
-                           : '<span class="tag">未选</span>') + '</td>'
-        + '<td><button class="mini" data-bt-choice="' + a.id + '" data-bt-value="1">选中</button> '
-        + '<button class="mini" data-bt-choice="' + a.id + '" data-bt-value="0"'
-        + (chosen ? '' : ' disabled') + '>撤销</button></td></tr>';
+    groups.sort(function (a, b) {
+      return (a.partNo || 0) - (b.partNo || 0)
+        || (a.choices[0] ? a.choices[0].id : 0) - (b.choices[0] ? b.choices[0].id : 0);
     });
-    return html + '</tbody></table></section>';
+
+    var html = '<section class="panel"><h2>分支选择 <span class="tag">'
+      + groups.length + ' 处</span></h2>'
+      + '<p class="small">每一处选择对应剧情里的一个分歧点。游戏里选定后可以花道具重选，'
+      + '所以历史选择会保留——一处选择过的选项都算数。</p>';
+
+    groups.forEach(function (g, index) {
+      var label = (g.storyTitle ? g.storyTitle + ' · ' : '') + (g.title || '');
+      html += '<details class="tree" data-key="btChoice' + index + '">'
+        + '<summary><b>' + esc(label || ('#' + g.questBattleId)) + '</b> '
+        + '<span class="small">选项 ' + g.choices.length
+        + (g.chosen.length ? ' · 已选 ' + g.chosen.length : ' · 未选')
+        + ' · 节点 #' + esc(g.questBattleId)
+        + (g.partNo ? ' · 第 ' + g.partNo + ' 部' : '') + '</span></summary>'
+        + '<div class="treeBody"><table class="miniTable"><thead><tr>'
+        + '<th>编号</th><th>选项内容</th><th>状态</th><th>操作</th>'
+        + '</tr></thead><tbody>';
+      g.choices.forEach(function (c) {
+        var on = (branch.alternatives[String(c.id)] || 0) > 0;
+        html += '<tr><td class="num">' + c.id + '</td>'
+          + '<td>' + esc(c.text || '（剧情脚本里没有这条选项的文本）') + '</td>'
+          + '<td>' + (on ? '<span class="tag ok">已选</span>'
+                         : '<span class="tag">未选</span>') + '</td>'
+          + '<td><button class="mini" data-bt-choice="' + c.id + '" data-bt-value="1"'
+          + (on ? ' disabled' : '') + '>选中</button> '
+          + '<button class="mini" data-bt-choice="' + c.id + '" data-bt-value="0"'
+          + (on ? '' : ' disabled') + '>撤销</button></td></tr>';
+      });
+      html += '</tbody></table></div></details>';
+    });
+    return html + '</section>';
   }
 
   function branchItemsHtml(branch) {
@@ -4826,7 +4896,7 @@ function renderSectionDetail() {
       if (d.branch && S.branchPoint) {
         var detail = branchPointHtml(d.branch, S.branchPoint);
         if (detail) {
-          var host = $('main').querySelector('[data-bt-tree]');
+          var host = $('main').querySelector('[data-bt-host]');
           if (host && host.parentNode) {
             host.parentNode.insertAdjacentHTML('beforeend', detail);
             var back = $('main').querySelector('[data-bt-close]');

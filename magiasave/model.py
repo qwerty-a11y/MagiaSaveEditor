@@ -4707,6 +4707,7 @@ class Editor:
                 "connects": point.get("connects") or [],
                 "operand": point.get("operand"),
                 "storyId": point.get("storyId"),
+                "sectionTitle": point.get("sectionTitle"),
                 "storyTitle": point.get("storyTitle"),
                 "choices": point.get("choices") or [],
                 "conditionTexts": point.get("conditionTexts") or [],

@@ -47,7 +47,7 @@ def load_scenario_texts(scenario_dir, story_ids, id_of):
     return out
 
 
-def build_branch_section(root, scenario_dir, id_of):
+def build_branch_section(root, scenario_dir, id_of, section_titles=None):
     """eventBranchEvents -> 剧情树需要的形状。
 
     只有这一族同时具备节点坐标与连线目标，能画成树。
@@ -129,6 +129,7 @@ def build_branch_section(root, scenario_dir, id_of):
                 "requires": requires,
                 "choices": choices,
                 "storyId": story_id,
+                "sectionTitle": (section_titles or {}).get(str(quest_id)),
                 "storyTitle": titles.get(str(story_id)),
                 "conditionTexts": (list(node.get("firstOpenConditionList") or [])
                                    + list(node.get("secondOpenConditionList") or [])),

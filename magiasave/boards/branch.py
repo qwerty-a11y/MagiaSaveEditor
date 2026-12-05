@@ -105,12 +105,22 @@ class BranchBoard:
                 })
             elif kind == "alternative":
                 ok = int(ident) in chosen if ident is not None else False
+                label = self.alternative_label(event_id, ident)
                 items.append({
                     "kind": "alternative", "id": ident, "need": True,
-                    "have": ok, "ok": ok,
-                    "text": "选择分支 %s" % ident,
+                    "have": ok, "ok": ok, "label": label,
+                    "text": "选择「%s」" % label,
                 })
         return items
+
+    def alternative_label(self, event_id, alternative_id):
+        """选项编号对应的选项文本。取不到就退回编号。"""
+        want = int(alternative_id)
+        for point in self.graph.branch_points(event_id).values():
+            for choice in point.get("choices") or []:
+                if int(choice.get("alternativeId") or 0) == want and choice.get("text"):
+                    return choice["text"]
+        return "#%d" % want
 
     def branch_open(self, quest_id):
         """这一关现在能不能打。
