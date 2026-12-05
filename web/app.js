@@ -4448,7 +4448,8 @@ function renderSectionDetail() {
       + '<span><b class="btTag btTagChoice">选</b>需选分支</span>'
       + '<span><b class="btTag btTagItem">道</b>需道具</span>'
       + '<span><i class="btEdgeSample"></i>前置连线（已通行为紫色）</span>'
-      + '</div>';
+      + '</div>'
+      + '</div>';   // 关 bt-wrap（它包着树和图例，不闭合会把侧栏吃进去）
     return html;
   }
 
