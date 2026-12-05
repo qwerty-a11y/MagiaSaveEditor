@@ -132,6 +132,18 @@ class ChapterGraph:
     def mission_codes(self, quest_id):
         return self.dep.mission_codes(quest_id)
 
+    def is_challenge(self, quest_id):
+        return self.dep.is_challenge(quest_id)
+
+    def challenge_of(self, quest_id):
+        return self.dep.challenge_of(quest_id)
+
+    def challenge_requires(self, quest_id):
+        return self.dep.challenge_requires(quest_id)
+
+    def challenge_needs_section(self, quest_id):
+        return self.dep.challenge_needs_section(quest_id)
+
     def quests_of_section_all(self, section_id):
         return self.dep.quests_of_section(section_id)
 

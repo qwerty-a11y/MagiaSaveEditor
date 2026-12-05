@@ -686,7 +686,45 @@ def build(root, activity_data=None):
             "type": row.get("questBattleType"),
             "missionCodes": codes,
             "unlockedBy": sorted(rev_quest_sources.get(qid, ())),
+            # requiresQuests / requiresSection 由下面的挑战关段落填
+            "challengeOf": None,
+            "requiresQuests": [],
+            "requiresSectionCleared": False,
         }
+
+    # ------------------------------------------------------ 挑战关（HARD）
+    # 游戏规则：
+    #   1. 本话的普通关全部通关之后，本话的挑战关才解锁；
+    #   2. 同话内挑战关是链式的——第 1 关无前置，第 N 关要第 N-1 关通关；
+    #   3. 不同话的挑战关之间**没有**依赖。
+    # 挑战关不参与小节通关判定（requiredQuests 里不含它们）。
+    challenge_by_quest = {}
+    for key, node in quests.items():
+        if node["type"] != "HARD":
+            continue
+        sid = node["sectionId"]
+        if sid is None:
+            continue
+        # 同一话里的挑战关按 index 排序，链式串起来
+        challenge_by_quest.setdefault(sid, []).append(node)
+    for sid, items in challenge_by_quest.items():
+        items.sort(key=lambda n: (n.get("index") or 0, n["questBattleId"]))
+        for position, node in enumerate(items):
+            node["requiresSectionCleared"] = True
+            if position:
+                node["requiresQuests"] = [items[position - 1]["questBattleId"]]
+    # 记录挑战关对应的普通关（同话同 index 的 NORMAL），便于界面显示
+    normal_by_section = {}
+    for key, node in quests.items():
+        if node["type"] != "HARD":
+            continue
+    for key, node in quests.items():
+        if node["type"] == "NORMAL":
+            normal_by_section.setdefault(
+                (node["sectionId"], node["index"]), node["questBattleId"])
+    for sid, items in challenge_by_quest.items():
+        for node in items:
+            node["challengeOf"] = normal_by_section.get((sid, node["index"]))
 
     # ------------------------------------------------------------ 章节点
     chapters = {}

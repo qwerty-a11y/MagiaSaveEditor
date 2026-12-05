@@ -327,6 +327,63 @@ class ProgressBoard:
                     stack.append(int(dep))
         return touched
 
+    # -------- 挑战关（HARD）
+    #
+    # 游戏规则：
+    #   1. 本话普通关全部通关 => 本话挑战关解锁（建行）；
+    #   2. 同话内挑战关链式：第 1 关无前置，第 N 关要第 N-1 关通关；
+    #   3. 不同话的挑战关之间无依赖。
+    # 挑战关不参与小节通关判定，只在满足条件时按上一条建行。
+
+    def challenge_open(self, quest_id):
+        """这一场挑战关现在能不能打。"""
+        if not self.graph.is_challenge(quest_id):
+            return False
+        node = self.graph.dep.quest(quest_id) or {}
+        sid = node.get("sectionId")
+        if sid is None:
+            return False
+        if self.graph.challenge_needs_section(quest_id):
+            if not self._section_cleared_by_quests(int(sid)):
+                return False
+        cleared = self.cleared_quests()
+        for dep in self.graph.challenge_requires(quest_id):
+            if int(dep) not in cleared:
+                return False
+        return True
+
+    def _unlock_challenges(self):
+        """本话普通关全通后，按链式顺序建出挑战关的行。
+
+        只建到「第一个还没通关的挑战关」为止：后面的要先通前一关。
+        返回改动条数。
+        """
+        graph = self.graph
+        touched = 0
+        quest_ids = {int(r.get(QUEST_KEY)) for r in self.quests()
+                     if r.get(QUEST_KEY) is not None}
+        cleared = self.cleared_quests()
+        for sid in graph.dep.section_ids():
+            if not self.manages(sid):
+                continue
+            challenges = [int(q) for q in graph.all_quests_of_section(sid)
+                          if graph.is_challenge(q)]
+            if not challenges:
+                continue
+            if not self._section_cleared_by_quests(sid):
+                continue
+            challenges.sort(key=lambda q: (graph.dep.quest(q) or {}).get('index') or 0)
+            for qid in challenges:
+                if qid in quest_ids:
+                    if qid not in cleared:
+                        break   # 这一关还没通，后面的先不开
+                    continue
+                self.store.ensure(QUEST_TABLE, QUEST_KEY, qid, self._quest_template())
+                quest_ids.add(qid)
+                touched += 1
+                break           # 一次只开一场，通了下轮再开下一场
+        return touched
+
     def fill_chapter(self, chapter_id):
         """整章通关时把本章还没通的话补齐。
 
@@ -411,6 +468,10 @@ class ProgressBoard:
                     owner = graph.dep.section_of_quest(target)
                     if owner is not None and not self.manages(owner):
                         continue
+                    # 挑战关不走 unlock 传播：它们由 _unlock_challenges 按
+                    # 「本话普通关全通 + 同话链式」单独开放。
+                    if graph.is_challenge(target):
+                        continue
                     if target in quest_ids:
                         continue
                     self.store.ensure(QUEST_TABLE, QUEST_KEY, target,
@@ -420,6 +481,9 @@ class ProgressBoard:
             touched += added
             if not added:
                 break
+
+        # 挑战关：本话普通关全通后按链式顺序开放（每轮只开一场）
+        touched += self._unlock_challenges()
 
         # 主线 / 支线的 canPlay 恒为 true：游戏里 settlement.js:1449 建行时
         # 唯一赋值就是 canPlay = true，此后永不回头改（已有行一律跳过）。

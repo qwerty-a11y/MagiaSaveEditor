@@ -301,6 +301,28 @@ class DepGraph:
         node = self.quest(quest_id) or {}
         return _ids(node.get("unlockedBy"))
 
+    # ------------------------------------------------ 挑战关（HARD）依赖
+    def is_challenge(self, quest_id):
+        node = self.quest(quest_id) or {}
+        return node.get("type") == "HARD"
+
+    def challenge_of(self, quest_id):
+        """挑战关对应的普通关；不是挑战关返回 None。"""
+        node = self.quest(quest_id) or {}
+        return node.get("challengeOf")
+
+    def challenge_requires(self, quest_id):
+        """挑战关的直接前置（同话内上一场挑战关）。
+
+        另外还要求本话普通关全部通关——见 challenge_open()。
+        """
+        node = self.quest(quest_id) or {}
+        return _ids(node.get("requiresQuests"))
+
+    def challenge_needs_section(self, quest_id):
+        node = self.quest(quest_id) or {}
+        return bool(node.get("requiresSectionCleared"))
+
     def mission_codes(self, quest_id):
         """该战斗的三条三星条件码。None 表示这一关没有这个条件。"""
         node = self.quest(quest_id) or {}
