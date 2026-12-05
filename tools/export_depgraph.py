@@ -661,6 +661,9 @@ def build(root, activity_data=None):
             "costumeIndexOnly": costume_unbuilt.get(sid),
             "conditions": conditions,
             "completedChapter": id_of((rule.get("completedChapter") or {}).get("chapterId")),
+            # DFS 用的反向边：这一话被哪些话依赖。导出时一次算完，
+            # 运行时不推算（同 chapter.unlocks.chapters 的做法）。
+            "requiredBy": [],
         }
 
     # ------------------------------------------------------------ 战斗节点
@@ -720,6 +723,50 @@ def build(root, activity_data=None):
             "puella": puella_chapters.get(cid),
             "unlocks": {"chapters": sorted(out_chapters)},
         }
+
+    # ------------------------------------------------- 话级依赖图（DFS 用）
+    # 章与章的依赖映射成话与话：父章最后一话 -> 子章第一话。
+    # 这样 DFS 只需要处理「话」一种节点，章只是若干话的容器。
+    #
+    # requires[sid]     这一话直接依赖哪些话（要它们全通）
+    # requiredBy[sid]   这一话是哪些话的前置（DFS 向前 / 向后都用得上）
+    requires = {}
+    for key, node in sections.items():
+        sid = int(key)
+        deps = set(int(x) for x in (node["unlockedBy"]["sections"] or []))
+        deps |= set(int(x) for x in (node["unlockedBy"]["allOfSections"] or []))
+        chapter = node["unlockedBy"]["chapter"]
+        if chapter is not None:
+            # 章级门控：每个前置章取它的最后一话
+            for parent in (chapters.get(str(chapter), {}).get("gate") or {}).get("allOfChapters") or []:
+                parent_node = chapters.get(str(parent)) or {}
+                parent_sections = parent_node.get("sections") or []
+                if parent_sections:
+                    deps.add(int(parent_sections[-1]))
+        requires[sid] = sorted(deps)
+
+    required_by = {}
+    for sid, deps in requires.items():
+        for dep in deps:
+            required_by.setdefault(dep, set()).add(sid)
+    for sid, node in sections.items():
+        node["requires"] = requires.get(int(sid), [])
+        node["requiredBy"] = sorted(required_by.get(int(sid), ()))
+
+    # ---------------------------------------------------------- 反向边补全
+    # 运行时只查表，不做推算。所以凡是要反向查询的关系，都必须在导出时算完：
+    #   chapter.unlocks.chapters   ← 被哪些章的门控引用（child_chapters 用）
+    # 小节→小节、小节→战斗、战斗←小节、章←小节 的反向已经在各自的
+    # unlockedBy / unlocks 里成对写好了。这里只补章→章这一对。
+    for key, node in chapters.items():
+        gate = node.get("gate") or {}
+        for parent in gate.get("allOfChapters") or []:
+            parent_node = chapters.get(str(parent))
+            if parent_node is None:
+                continue
+            out = set(parent_node["unlocks"].get("chapters") or [])
+            out.add(int(key))
+            parent_node["unlocks"]["chapters"] = sorted(out)
 
     edges = 0
     for node in sections.values():

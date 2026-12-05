@@ -126,13 +126,28 @@ def main():
               str(inconsistent(by_raw)[:3]))
 
     # ---- 路径五：回退也必须走同一条路
+    # 回退一节会沿派生链把后面的话一起退（自洽优先）：第 N 话没通，第 N+1 话
+    # 的解锁依据就不存在了，留着会造成"里面有没通关的、整章却标已通"。
     rollback = open_editor("granularity-rollback")
     rollback.apply([{"op": "chapter.clear", "chapterId": target, "cleared": True}])
     rollback.apply([{"op": "section.set", "sectionId": ids[0], "cleared": False}])
     flag, done, total = chapter_state(rollback, target)
-    check("按节回退后章节自动回退", flag is False and done == total - 1,
+    check("按节回退后章节自动回退", flag is False,
           "%s %d/%d" % (flag, done, total))
+    check("回退第一节会连带退掉后面的话", done == 0, "%d/%d" % (done, total))
     check("回退后无不一致", not inconsistent(rollback), str(inconsistent(rollback)[:3]))
+
+    # ---- 反过来：只补第一节不会把后面的也补上（精准操作）
+    rollback.apply([{"op": "section.set", "sectionId": ids[0], "cleared": True}])
+    flag, done, total = chapter_state(rollback, target)
+    check("补回第一节只通第一节", done == 1, "%d/%d" % (done, total))
+    check("章节仍为未通", flag is False, str(flag))
+
+    # ---- 点最后一节 → DFS 按依赖把前面补全
+    rollback.apply([{"op": "section.set", "sectionId": ids[-1], "cleared": True}])
+    flag, done, total = chapter_state(rollback, target)
+    check("点最后一节补全整章", flag is True and done == total,
+          "%s %d/%d" % (flag, done, total))
 
     # ---- 推论层无状态：sync 可重复调用且结果稳定
     probe = open_editor("granularity-idempotent")
@@ -143,7 +158,7 @@ def main():
     second = board.sync()
     check("sync 首次有效果", isinstance(first, dict), str(first))
     check("sync 幂等（第二次无改动）",
-          all(second.get(key) == 0 for key in ("chain", "removed", "chapters", "dropped")),
+          all(second.get(key) == 0 for key in ("derived", "unlocked", "removed", "chapters")),
           str(second))
 
     print()

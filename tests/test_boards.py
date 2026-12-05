@@ -223,8 +223,8 @@ def test_progress_board():
           progress.section(102301)["canPlay"] is True)
     second = progress.sync()
     check("sync 幂等",
-          second == {"filled": 0, "chain": 0, "removed": 0,
-                     "chapters": 0, "dropped": 0}, str(second))
+          second == {"derived": 0, "unlocked": 0, "removed": 0, "chapters": 0},
+          str(second))
 
     progress.set_chapter(22, False)
     progress.sync()

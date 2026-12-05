@@ -32,9 +32,10 @@ class ProgressBoard:
         self.baseline = baseline or {}
         self.stamp = stamp
         self.peers = peers or {}
-        # 本次事务刚建出来的行（属主在 Editor 里登记），清理阶段不能碰
-        self.protected_sections = set()
-        self.protected_quests = set()
+        # 本次事务刚建出来的行：A0 只清理这里的行（上游不成立才收回）。
+        # 之前就存在的行一律不删——那是玩家进度。
+        self.created_sections = set()
+        self.created_quests = set()
 
     # ---- 事实层：读
     def section(self, section_id):
@@ -153,158 +154,25 @@ class ProgressBoard:
                 row["lastClearedAt"] = self.stamp
         return changed
 
-    def reconcile(self):
-        """把整张图收敛到自洽。任何编辑之后都跑，不区分从哪个粒度进来。
-
-        自洽的定义（全部来自游戏侧的权威规则）：
-
-          1. 一节内：已通关的战斗若不在开头，它前面的 required 战斗必须也通
-             （点第 3 关 ⇒ 1、2 关必然是通的）；
-          2. 一章内：已通关的小节若不在开头，它前面的小节必须也通；
-          3. 有行的节，其前置必须成立（否则删行，见 _sync_story_chain 的 A0）；
-          4. 章的 cleared 由其 required sections 全通推出（_sync_chapters）。
-
-        1、2 是**向前补**，3、4 是**向后收**。两者一起迭代到不动点：
-        补完前面可能让后面够得着，收回后面也可能让前面失去依据。
-
-        返回改动条数。
-        """
-        total = 0
-        for _round in range(12):
-            step = self._fill_forward_quests() + self._fill_forward_sections()
-            total += step
-            if not step:
-                break
-        return total
-
-    def _fill_forward_quests(self):
-        """每节内部向前补齐：已通关的战斗前面不能有空洞。"""
-        changed = 0
-        cleared = self.cleared_quests()
-        for sid in self.graph.dep.section_ids():
-            required = self.graph.quests_of_section(sid)
-            if not required:
-                continue
-            done = [i for i, qid in enumerate(required) if qid in cleared]
-            if not done:
-                continue
-            last = max(done)
-            for qid in required[:last + 1]:
-                if qid in cleared:
-                    continue
-                self.set_quest(qid, cleared=True)
-                cleared.add(int(qid))
-                changed += 1
-        return changed
-
-    def _fill_forward_sections(self):
-        """每章内部向前补齐：任何一节开始有进度，它前面的小节必须整节补通。
-
-        「开始有进度」= 本节任意一个战斗通关，或本节已标记通关。
-        这是「前置」的本义：只要动了第 N 话，第 1..N-1 话就必然已经被打过
-        ——游戏的推进入口不许跳过。
-
-        补通的是本节的**判据战斗**（required，不含 HARD）；本节 cleared 由 sync 推出。
-        """
-        changed = 0
-        cleared = self.cleared_quests()
-        for cid in self.graph.dep.chapter_ids():
-            sections = self.graph.sections_of(cid)
-            if not sections:
-                continue
-            reached = -1
-            for index, sid in enumerate(sections):
-                if self._section_started(sid, cleared):
-                    reached = index
-            if reached <= 0:
-                continue
-            for sid in sections[:reached]:
-                if self._section_cleared_by_quests(sid):
-                    continue
-                for qid in self.graph.quests_of_section(sid):
-                    self.set_quest(int(qid), cleared=True)
-                    cleared.add(int(qid))
-                changed += 1
-        return changed
-
-    def _section_started(self, section_id, cleared=None):
-        """这一节是否已经有进度（任意判据战斗通关，或已标记通关）。"""
-        if (self.section(section_id) or {}).get("cleared") is True:
-            return True
-        cleared = cleared if cleared is not None else self.cleared_quests()
-        return any(qid in cleared for qid in self.graph.quests_of_section(section_id))
-
-    def _section_cleared_by_quests(self, section_id):
-        """这一节的战斗是否全部通关（事实判据，不看 cleared 字段）。
-
-        优先用 requiredQuestIds（游戏的通关判据，排除 HARD 等复战）；
-        没有 sectionRules 的族（角色剧情 / 衣装剧情 / 活动族）退回该节全部战斗。
-        """
-        required = self.graph.quests_of_section(section_id)
-        if not required:
-            required = self.graph.all_quests_of_section(section_id)
-        if not required:
-            return False
-        cleared = self.cleared_quests()
-        return all(int(qid) in cleared for qid in required)
-
-    def _chapter_cleared_by_quests(self, chapter_id):
-        """这一章的通关判据小节是否全部由战斗全通推出。"""
-        required = self.graph.required_sections(chapter_id)
-        if not required:
-            return False
-        return all(self._section_cleared_by_quests(sid) for sid in required)
-
-    def set_section_with_quests(self, section_id, cleared):
-        """把一节与它的全部战斗一起设为通关 / 未通关。
-
-        小节通关的定义就是「它的战斗全部通关」（见 _sync_story_chain 第 1、2 条），
-        所以单独改小节的 cleared 而不动战斗，下一秒就会被链规则推翻。
-        凡是「按小节」的入口都该走这个方法。
-        """
-        touched = 0
-        if self.set_section(section_id, cleared=cleared):
-            touched += 1
-        for qid in self.graph.quests_of_section(section_id):
-            if self.set_quest(int(qid), cleared=cleared):
-                touched += 1
-        return touched
-
-    def drop_section(self, section_id):
-        return self.store.remove(SECTION_TABLE, SECTION_KEY, int(section_id))
-
-    def drop_quest(self, quest_id):
-        return self.store.remove(QUEST_TABLE, QUEST_KEY, int(quest_id))
-
     # ---- 事实层：批量（章 / 整段）
     def set_chapter(self, chapter_id, cleared):
-        """把一章的全部战斗设成目标状态，返回改动条数。
-
-        只改战斗（事实）：小节 cleared / canPlay 与章状态都是推论。
-        没有 sectionRules 的节（103305 / 103306 这类）退回该节全部战斗。
-        """
+        """把一章的全部判据战斗设成目标状态。只改战斗，其余靠管道推导。"""
         touched = 0
         for sid in self.graph.sections_of(chapter_id):
-            quests = (self.graph.quests_of_section(sid)
-                      or self.graph.all_quests_of_section(sid))
-            for qid in quests:
+            for qid in self._clear_predicate(sid):
                 if self.set_quest(int(qid), cleared=cleared):
                     touched += 1
         return touched
 
-    def set_chapter_chain(self, chapter_id, cleared):
-        """通关补齐前置链 / 回退递归后继链。
-
-        返回 (处理过的章列表, 改动条数)。
-        """
-        order = (self.graph.completion_order(chapter_id) if cleared
-                 else self.graph.rollback_order(chapter_id))
+    def set_section_with_quests(self, section_id, cleared):
+        """把一节的判据战斗设成目标状态。"""
         touched = 0
-        for cid in order:
-            touched += self.set_chapter(cid, cleared)
-        return order, touched
+        for qid in self._clear_predicate(section_id):
+            if self.set_quest(int(qid), cleared=cleared):
+                touched += 1
+        return touched
 
-    # ---- 推论层
+    # ---- 推论层：章节行
     def chapter_rows(self):
         rows = self.store.state.get(CHAPTER_TABLE)
         if rows is None:
@@ -314,235 +182,390 @@ class ProgressBoard:
     def chapter_row(self, chapter_id):
         return self.store.find(CHAPTER_TABLE, CHAPTER_KEY, int(chapter_id))
 
-    def sync(self, keep_transient=False):
-        """把事实推导成推论，并收敛到自洽。幂等：第二次起全部返回 0。
+    # 剧情自洽只管主线与支线。其余族（魔法少女剧情、衣装剧情、第三部、
+    # 活动族…）各有独立生命周期，这里既不校验它们的合法性，也不改它们的行。
+    MANAGED_QUEST_TYPES = ("MAIN", "SUB")
 
-        顺序：先按图补行 → 再向前补齐（向前不能有空洞）→ 再收掉不成立的行 →
-        最后重算章状态。补和收会互相触发，所以整体迭代到不动点。
+    def manages(self, section_id):
+        """这一节的 cleared / 前置链是否由剧情自洽逻辑负责。"""
+        node = self.graph.dep.section(section_id) or {}
+        return node.get("questType") in self.MANAGED_QUEST_TYPES
 
-        返回 {"filled", "chain", "removed", "chapters", "dropped"}。
+    def _clear_predicate(self, section_id):
+        """这一节「通关」的战斗判据；不受管的节返回空（不推 cleared）。
+
+        受管（MAIN / SUB）：
+          1. 有 sectionRules.requiredQuestIds -> 就用它（游戏结算的唯一判据）；
+          2. 属于某章但没有规则（103304..103306 这类）-> 该节全部战斗。
         """
-        # 注意：向前补齐（reconcile）不在这里跑。
-        # sync 每次事务都会调用，若把「向前补齐」放进来，回退一关会被立刻补回去，
-        # 玩家永远退不动。补齐只在编辑入口按方向显式调用（见 Editor._op_*）。
-        chain, removed = self._sync_story_chain(keep_transient)
-        filled = 0
-        cleared = self.cleared_sections()
-        completion = self.graph.completion_map(cleared)
-        return {
-            "filled": filled,
-            "chain": chain,
-            "removed": removed,
-            "chapters": self._sync_chapters(completion),
-            "dropped": 0 if keep_transient else self._drop_transient(),
-        }
+        if not self.manages(section_id):
+            return []
+        required = self.graph.quests_of_section(section_id)
+        if required:
+            return [int(q) for q in required]
+        return [int(q) for q in self.graph.all_quests_of_section(section_id)]
 
-    def _sync_story_chain(self, keep_transient=False):
-        """剧情链自洽。逐族照游戏侧的权威实现，全部查 depgraph。
+    def _section_cleared_by_quests(self, section_id):
+        """这一节的判据战斗是否全部通关（事实判据，不看 cleared 字段）。"""
+        required = self._clear_predicate(section_id)
+        if not required:
+            return False
+        cleared = self.cleared_quests()
+        return all(qid in cleared for qid in required)
 
-        游戏里有六套独立机制会给 userSectionList 建行，这里按依赖顺序跑：
+    # ==================== 归一化 + 固定顺序收敛 ====================
+    # 所有编辑粒度（战斗 / 话 / 章）先归一化成战斗锚点，再走固定四步：
+    #   1. 链扩展  通关向前补依赖链；回退向后退派生链
+    #   2. cleared  按判据战斗推导通关状态，补出该有的行
+    #   3. unlock   按依赖图推导解锁，建出下游行
+    #   4. 清理     最后才删多余行（判断依赖前三步的结果）
 
-          A. unlock 传播      settlement.js: completeSection() :1436-1457
-             requiredQuestIds 全通 ⇒ cleared；cleared 之后按 unlock 建下游行；
-             已有行一律跳过；建 section 行时 canPlay = true（canPlay 唯一赋值点）。
-             汇聚门控 sectionUnlockPrerequisites 走 AND。
+    def combat_order(self, section_id):
+        return [int(q) for q in self.graph.all_quests_of_section(section_id)]
 
-          B. 章级门控         side-story.js:70 / puella-pillar.js:14
-             章的全部前置章通关 ⇒ 建该章章行 + 入口节行（canPlay = true）。
+    def _first_quest(self, section_id):
+        order = self.combat_order(section_id)
+        return order[0] if order else None
 
-          C. 角色/衣装剧情    session.js: characterProfile() :549
-             拥有该角色 ⇒ 建节行，逐节按 characterSectionOpen() 算 canPlay。
+    def _last_quest(self, section_id):
+        order = self.combat_order(section_id)
+        return order[-1] if order else None
 
-          D. 第三部           puella-historia.js: project() :27/:36/:40
-             章内顺序推进；modernUnlockRules 走「前一节通关 + 通关时代数」。
+    # -------- 话级 DFS：向前补依赖 / 向后退派生
+    #
+    # 话内的战斗由 _fill_anchor 处理，出了话的边界一律走标准 DFS，
+    # 递归关系来自 depgraph 里预计算好的 requires / requiredBy。
+    # 章不是独立节点：章依赖已经在导出时映射成「父章最后话 -> 子章第一话」。
 
-          E. 活动族           event-tower / daily-tower / event-branch / …
-             有显式 sectionPrerequisites 的按 AND，其余按活动期由各自投影给行；
-             编辑器不复活活动期，只保证已有行自洽。
+    def _fill_section(self, section_id):
+        """把一话的判据战斗全部设为通关。返回改动条数。"""
+        touched = 0
+        for qid in self._clear_predicate(section_id):
+            if self.set_quest(int(qid), cleared=True, create=True):
+                touched += 1
+        return touched
 
-        唯一在游戏之上的加工：把「已通关节本该解锁、但存档里缺行」的补出来——
-        因为编辑器允许单节编辑，玩家可能把中间某节退回去，而游戏不会自动补。
+    def _clear_section(self, section_id):
+        touched = 0
+        for qid in self._clear_predicate(section_id):
+            if self.set_quest(int(qid), cleared=False):
+                touched += 1
+        return touched
+
+    def chain_to_prerequisites(self, section_id, anchor_quest=None):
+        """DFS：从这一话出发，把所有（递归）前置话整节补通。
+
+        锚点所在那一话只补到锚点（点第 3 关 -> 1、2、3 通）；
+        其余前置话整节补通——它们只是"能进得去"的条件，不是编辑目标。
+
+        标准 DFS，显式栈，visited 防环：
+          visited 在**入栈时**标记，保证每个话只处理一次。
         """
-        graph = self.graph
-        cleared_quests = self.cleared_quests()
-        sections = {}
-        for row in self.sections():
-            sid = row.get(SECTION_KEY)
-            if sid is not None:
-                sections[int(sid)] = row
+        anchor_section = int(section_id)
+        anchor_quest = None if anchor_quest is None else int(anchor_quest)
         touched = 0
 
-        def create_section(sid):
-            new, _ = self.store.ensure(SECTION_TABLE, SECTION_KEY, sid,
-                                       self._section_template())
-            new["canPlay"] = True
-            sections[sid] = new
-            return new
+        # ---- 1. 锚点所在话：只补到锚点
+        targets = [int(q) for q in self._clear_predicate(anchor_section)]
+        if anchor_quest is not None and anchor_quest in targets:
+            targets = targets[:targets.index(anchor_quest) + 1]
+        elif anchor_quest is not None:
+            # 锚点不是判据（挑战关）-> 不动判据战斗
+            targets = []
+        for qid in targets:
+            if self.set_quest(int(qid), cleared=True, create=True):
+                touched += 1
 
-        # ---- A1b. 判据战斗全通但还没有行的节，先建行再让 A1 推 cleared。
-        #           reconcile() 向前补战斗时会制造这种状态（点第 2 话补通了第 1 话的
-        #           战斗，但第 1 话的行还没建）。不建行的话 cleared 永远推不出来。
-        for sid in graph.dep.section_ids():
-            if sid in sections:
+        # ---- 2. 前置话：DFS 沿 requires 一路向上
+        visited = {anchor_section}
+        stack = list(self.graph.section_requires(anchor_section))
+        while stack:
+            sid = int(stack.pop())
+            if sid in visited:
                 continue
-            # 与 A1 同一套判据：有规则用 required，没有规则退回全部战斗
-            required = (graph.quests_of_section(sid)
-                        or graph.all_quests_of_section(sid))
+            visited.add(sid)
+            if not self.manages(sid):
+                continue
+            touched += self._fill_section(sid)
+            for dep in self.graph.section_requires(sid):
+                if int(dep) not in visited:
+                    stack.append(int(dep))
+        return touched
+
+    def chain_from_derived(self, section_id, anchor_quest=None, whole_section=False):
+        """DFS：把锚点之外的全部（递归）下游话整节退成未通关。
+
+        锚点所在的话**不参与 DFS**：它只退锚点那一场（回退第 2 关不动同话的
+        1、3、4 关）。下游的话整节退——派生链断了，后面的解锁依据就没了。
+        """
+        anchor_section = int(section_id)
+        # whole_section: 整话 / 整章回退——锚点所在话整节退。
+        # 否则只退锚点那一场（回退第 2 关不动第 1、3、4 关）。
+        touched = 0
+        if whole_section or anchor_quest is None:
+            touched = self._clear_section(anchor_section)
+        elif self.set_quest(int(anchor_quest), cleared=False):
+            touched += 1
+        visited = {anchor_section}
+        stack = list(self.graph.section_required_by(anchor_section))
+        while stack:
+            sid = int(stack.pop())
+            if sid in visited:
+                continue
+            visited.add(sid)
+            if not self.manages(sid):
+                continue
+            # 派生链断了，下游话的解锁依据就不存在了 —— 按「有行 = 可玩」的
+            # 语义，锁定只能用删行表达（canPlay 恒 true，不靠它表达状态）。
+            # 战斗行要跟着一起删，否则会留下一堆没有所属小节的孤儿行。
+            for qid in self.graph.all_quests_of_section(sid):
+                self.store.remove(QUEST_TABLE, QUEST_KEY, int(qid))
+            self._drop_section(sid)
+            touched += 1
+            for dep in self.graph.section_required_by(sid):
+                if int(dep) not in visited:
+                    stack.append(int(dep))
+        return touched
+
+    def fill_chapter(self, chapter_id):
+        """整章通关时把本章还没通的话补齐。
+
+        线性章里 DFS 已经覆盖；非线性章有分支小节不在主链上，
+        靠这一步补齐（规则 5：插入一步，把本章仍未通关的话设为通关）。
+        """
+        touched = 0
+        for sid in self.graph.sections_of(chapter_id):
+            if not self.manages(sid):
+                continue
+            if self._section_cleared_by_quests(sid):
+                continue
+            touched += self._fill_section(sid)
+        return touched
+
+    def _derive_cleared(self):
+        graph = self.graph
+        cleared_quests = self.cleared_quests()
+        touched = 0
+        sections = {int(r.get(SECTION_KEY)): r for r in self.sections()
+                    if r.get(SECTION_KEY) is not None}
+        for sid in graph.dep.section_ids():
+            if sid in sections or not self.manages(sid):
+                continue
+            required = self._clear_predicate(sid)
             if not required or not all(qid in cleared_quests for qid in required):
                 continue
-            create_section(sid)
+            row, _ = self.store.ensure(SECTION_TABLE, SECTION_KEY, sid,
+                                       self._section_template())
+            row['canPlay'] = True
+            sections[sid] = row
             touched += 1
-
-        # ---- A1. cleared 由 requiredQuestIds 全通决定（含刚建出来的行）
-        #         游戏侧（settlement.js:1412）只在战斗全通时才把节标通关，
-        #         从不会主动把已通关的节退回去——玩家显式标记的通关（带 clearedAt）
-        #         是事实，不能因为战斗没打就抹掉。
-        for sid in list(sections):
-            # 有 sectionRules 的用判据战斗；角色/衣装/活动族没有规则，退回全部战斗
-            required = graph.quests_of_section(sid) or graph.all_quests_of_section(sid)
-            row = sections[sid]
+        for sid, row in sections.items():
+            if not self.manages(sid):
+                continue
+            required = self._clear_predicate(sid)
             if not required:
                 continue
             all_cleared = all(qid in cleared_quests for qid in required)
-            if row.get("cleared") is True and not all_cleared and row.get("clearedAt"):
+            if row.get('cleared') is True and not all_cleared and row.get('clearedAt'):
                 continue
-            if row.get("cleared") is not all_cleared:
-                row["cleared"] = all_cleared
+            if row.get('cleared') is not all_cleared:
+                row['cleared'] = all_cleared
                 touched += 1
+        return touched
 
-        def create_quest(qid):
-            self.store.ensure(QUEST_TABLE, QUEST_KEY, qid, self._quest_template())
+    def _derive_unlock(self):
+        graph = self.graph
+        sections = {int(r.get(SECTION_KEY)): r for r in self.sections()
+                    if r.get(SECTION_KEY) is not None}
+        # 战斗存在性用集合判，不要每建一次就线性扫全表：
+        # 1746 行 × 数千次 = 上百万次比较，是这条链上最大的单项开销。
+        quest_ids = {int(r.get(QUEST_KEY)) for r in self.quests()
+                     if r.get(QUEST_KEY) is not None}
+        touched = 0
 
-        # ---- A0. 先清理：上游已不成立的行删掉。放在建行之前，
-        #         否则会「建了又删」，并且 sync 不再幂等。
-        #         基线行一律不动（那是玩家真实进度）。
-        #         keep_transient 时不删——本次事务显式补出来的行要留住。
-        baseline = self._baseline_sections()
-        protected = set(getattr(self, "protected_sections", ()) or ())
-        removed = 0
-        for sid in ([] if keep_transient else list(sections)):
-            if sid in baseline or sid in protected or sections[sid].get("cleared") is True:
-                continue
-            src = graph.section_sources(sid)
-            if src.get("characterStory") or graph.puella_rule(sid) or graph.activity(sid):
-                continue
-            if src["chapter"] is not None:
-                if not graph.gate_open(src["chapter"],
-                                       graph.completion_map(self.cleared_sections())):
-                    self._drop_section(sid)
-                    del sections[sid]
-                    removed += 1
-                continue
-            deps = list(src["sections"]) + list(src["allOfSections"])
-            if not deps:
-                continue
-            if any((sections.get(dep) or {}).get("cleared") is True for dep in deps):
-                continue
-            self._drop_section(sid)
-            del sections[sid]
-            removed += 1
+        def create_section(sid):
+            row, _ = self.store.ensure(SECTION_TABLE, SECTION_KEY, sid,
+                                       self._section_template())
+            row['canPlay'] = True
+            sections[sid] = row
+            return row
 
-        # ---- A2. unlock 传播（收敛循环：中间缺行会断链）
         for _round in range(8):
             added = 0
-            for sid in list(sections):
-                if sections[sid].get("cleared") is not True:
+            for sid, row in list(sections.items()):
+                if row.get('cleared') is not True:
                     continue
                 for target in graph.dep.unlock_sections(sid):
-                    if target in sections:
+                    target = int(target)
+                    if target in sections or not self.manages(target):
                         continue
-                    gates = graph.section_sources(target)["allOfSections"]
+                    gates = graph.section_sources(target)['allOfSections']
                     if gates and not all(
-                            (sections.get(p) or {}).get("cleared") is True for p in gates):
+                            (sections.get(int(p)) or {}).get('cleared') is True
+                            for p in gates):
                         continue
                     create_section(target)
                     added += 1
                 for target in graph.dep.unlock_quests(sid):
-                    if self.quest(target) is not None:
+                    target = int(target)
+                    owner = graph.dep.section_of_quest(target)
+                    if owner is not None and not self.manages(owner):
                         continue
-                    create_quest(target)
+                    if target in quest_ids:
+                        continue
+                    self.store.ensure(QUEST_TABLE, QUEST_KEY, target,
+                                      self._quest_template())
+                    quest_ids.add(target)
                     added += 1
             touched += added
             if not added:
                 break
 
-        # ---- B. 章级门控：前置章全通 ⇒ 建章行 + 入口节行
-        cleared_sections = self.cleared_sections()
-        completion = graph.completion_map(cleared_sections)
+        # 主线 / 支线的 canPlay 恒为 true：游戏里 settlement.js:1449 建行时
+        # 唯一赋值就是 canPlay = true，此后永不回头改（已有行一律跳过）。
+        # 所以"有行 = 可玩"，不需要也不应该在这里推导 canPlay。
+        completion = graph.completion_map(self.cleared_sections())
         for cid in graph.dep.chapter_ids():
             entry = graph.entry_section(cid)
-            if entry is None:
+            if entry is None or int(entry) in sections:
+                continue
+            if not self.manages(int(entry)):
                 continue
             if not graph.gate_open(cid, completion):
                 continue
-            if entry not in sections:
-                create_section(entry)
-                touched += 1
-            for qid in graph.dep.quests_of_section(entry):
-                if self.quest(qid) is None:
-                    create_quest(qid)
-                    touched += 1
-
-        # ---- C. 角色/衣装剧情：拥有角色 ⇒ 建节行 + 战斗行
-        owned_chara, worn = self._owned_appearance()
-        for sid, entry in graph.dep.character_story_sections().items():
-            chara_id = entry.get("charaId")
-            if chara_id is None or int(chara_id) not in owned_chara:
-                continue
-            if entry.get("family") == "COSTUME":
-                if (int(chara_id), str(entry.get("live2dId"))) not in worn:
-                    continue
-            if sid not in sections:
-                create_section(sid)
-                touched += 1
-            for qid in entry.get("quests") or []:
-                if self.quest(qid) is None:
-                    create_quest(qid)
-                    touched += 1
-
-        # ---- D. 第三部：章内顺序推进 + modernUnlockRules
-        for sid in graph.dep.section_ids():
-            rule = graph.puella_rule(sid)
-            if not rule:
-                continue
-            if sid in sections:
-                continue
-            chapter = graph.puella_chapter(graph.chapter_of_section(sid))
-            previous = rule.get("previousSectionId")
-            if previous is None:
-                continue
-            if (sections.get(int(previous)) or {}).get("cleared") is not True:
-                continue
-            eras = rule.get("minimumCompletedEras")
-            if eras is not None:
-                done = 0
-                for cid in graph.dep.puella_chapters():
-                    entry = graph.puella_chapter(cid) or {}
-                    last = entry.get("lastSectionId")
-                    if last and (sections.get(int(last)) or {}).get("cleared") is True:
-                        done += 1
-                if done < eras:
-                    continue
-            create_section(sid)
-            for qid in graph.dep.quests_of_section(sid):
-                if self.quest(qid) is None:
-                    create_quest(qid)
+            create_section(int(entry))
+            for qid in self._clear_predicate(int(entry)):
+                if self.quest(int(qid)) is None:
+                    self.store.ensure(QUEST_TABLE, QUEST_KEY, int(qid),
+                                      self._quest_template())
             touched += 1
+        return touched
 
-        # ---- E. 活动族：只处理有显式 AND 门控的
-        for sid in graph.dep.section_ids():
-            gates = graph.all_of_quests(sid)
-            if not gates or sid in sections:
+    def _sweep(self, keep_transient=False):
+        if keep_transient:
+            return 0
+        created = set(getattr(self, 'created_sections', ()) or ())
+        if not created:
+            return 0
+        graph = self.graph
+        baseline = self._baseline_sections()
+        sections = {int(r.get(SECTION_KEY)): r for r in self.sections()
+                    if r.get(SECTION_KEY) is not None}
+        completion = graph.completion_map(self.cleared_sections())
+        removed = 0
+        # 本次操作的锚点小节永远保留：玩家点进来的那一节本来就该在，
+        # 哪怕它这次一场战斗都没通（比如只清挑战关）。
+        anchored = set(getattr(self, 'anchored_sections', ()) or ())
+        for sid in list(created):
+            row = sections.get(int(sid))
+            if row is None:
                 continue
-            if not all(qid in cleared_quests for qid in gates):
+            if int(sid) in baseline or int(sid) in anchored:
                 continue
-            create_section(sid)
-            for qid in graph.dep.quests_of_section(sid):
-                if self.quest(qid) is None:
-                    create_quest(qid)
+            if row.get('cleared') is True:
+                continue
+            if not self.manages(int(sid)):
+                continue
+            src = graph.section_sources(int(sid))
+            if src['chapter'] is not None:
+                if graph.gate_open(src['chapter'], completion):
+                    continue
+            else:
+                deps = list(src['sections']) + list(src['allOfSections'])
+                if not deps:
+                    continue
+                if any((sections.get(int(d)) or {}).get('cleared') is True
+                       for d in deps):
+                    continue
+            self._drop_section(int(sid))
+            del sections[int(sid)]
+            removed += 1
+        return removed
+
+    def sync(self, keep_transient=False):
+        """兼容入口：每次事务收尾都跑一遍完整管道。"""
+        return self.settle(keep_transient)
+
+    def settle(self, keep_transient=False):
+        """第二步到第四步跑到不动点，最后才清理。
+
+        cleared 与 unlock 互相触发：补通一节可能让某章够到门控，进而建出
+        新的入口节，那个新节又需要推 cleared。所以要迭代；清理必须在
+        收敛之后，否则会删掉下一轮还要用的行。
+        """
+        derived = 0
+        unlocked = 0
+        for _round in range(12):
+            step = self._derive_cleared() + self._derive_unlock()
+            derived += step
+            if not step:
+                break
+        removed = self._sweep(keep_transient)
+        completion = self.graph.completion_map(self.cleared_sections())
+        return {'derived': derived, 'unlocked': unlocked,
+                'removed': removed,
+                'chapters': self._sync_chapters(completion)}
+
+    def _normalize(self, granularity, ident, cleared):
+        if granularity == 'quest':
+            sid = self.graph.dep.section_of_quest(int(ident))
+            return ((sid, int(ident)) if sid is not None else (None, None))
+        # 整话 / 整章的锚点必须落在**判据**战斗上（不含 HARD 挑战关）：
+        # 通关要锚最后一关，回退要锚第一关，而挑战关不参与通关判定。
+        if granularity == 'section':
+            sid = int(ident)
+            quests = self._clear_predicate(sid)
+            if not quests:
+                return sid, None
+            return sid, (quests[-1] if cleared else quests[0])
+        if granularity == 'chapter':
+            sections = self.graph.sections_of(int(ident))
+            if not sections:
+                return None, None
+            sid = int(sections[-1] if cleared else sections[0])
+            quests = self._clear_predicate(sid)
+            if not quests:
+                return sid, None
+            return sid, (quests[-1] if cleared else quests[0])
+        return None, None
+
+    def apply(self, granularity, ident, cleared):
+        sid, quest_id = self._normalize(granularity, ident, cleared)
+        self.anchored_sections = set() if sid is None else {int(sid)}
+        if sid is None:
+            return {'granularity': granularity, 'ident': ident,
+                    'cleared': cleared, 'anchor': None, 'touched': 0}
+        touched = 0
+        if quest_id is not None:
+            if self.set_quest(int(quest_id), cleared=cleared, create=cleared):
+                touched += 1
+        elif self.section(sid) is None and cleared:
+            row, _ = self.store.ensure(SECTION_TABLE, SECTION_KEY, int(sid),
+                                       self._section_template())
+            row['canPlay'] = True
             touched += 1
-
-        return touched, removed
+        if cleared:
+            touched += self.chain_to_prerequisites(sid, quest_id)
+            if granularity == 'chapter':
+                # 整章通关：本章每一话都要补。只锚最后一话不够——非线性章里
+                # 分支话可能不在它的依赖链上（33 章的 103306 就没有 requires）。
+                for other in self.graph.sections_of(int(ident)):
+                    if int(other) == int(sid):
+                        continue
+                    if not self.manages(int(other)):
+                        continue
+                    touched += self._fill_section(int(other))
+                    touched += self.chain_to_prerequisites(int(other), None)
+        else:
+            # 整话 / 整章回退时锚点话整节退；单关回退只退那一场。
+            touched += self.chain_from_derived(
+                sid, quest_id, whole_section=(granularity != 'quest'))
+        outcome = self.settle()
+        outcome.update({'granularity': granularity, 'ident': ident,
+                        'cleared': cleared, 'anchor': quest_id,
+                        'kind': 'section' if quest_id is None else 'quest',
+                        'anchorSection': sid, 'touched': touched})
+        return outcome
 
     def _sync_chapters(self, completion):
         touched = 0
@@ -587,13 +610,14 @@ class ProgressBoard:
         return out
 
     def _drop_transient(self):
-        """删掉「按依赖图不该有、也不在基线里」的行。
+        """删掉「按依赖图不该有、也不在基线里」的**主线 / 支线**行。
 
-        判据完全查依赖图，不重复 sync 的知识：
+        判据：
           - 在基线里        → 玩家真实进度，永远保留
           - 已通关          → 历史事实，永远保留
+          - 不归本链管      → 保留（别的族的行由各自的实现负责）
           - 依赖图说该有行  → 保留
-        其余（活动期已过、前置已退、衣装已卸…）删掉。
+        其余（前置已退）删掉。
         """
         base_state = self.baseline.get("state") or {}
         base_sections = {int(r.get(SECTION_KEY)) for r in base_state.get(SECTION_TABLE) or []
@@ -613,6 +637,7 @@ class ProgressBoard:
                 sid = int(row.get(SECTION_KEY) or 0)
                 if (sid in base_sections or sid in protected
                         or row.get("cleared") is True
+                        or not self.manages(sid)
                         or self._section_should_exist(sid, completion, owned_chara, worn)):
                     keep.append(row)
                 else:

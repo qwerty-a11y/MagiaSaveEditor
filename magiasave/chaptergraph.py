@@ -91,6 +91,14 @@ class ChapterGraph:
     def section_ids(self):
         return self.dep.section_ids()
 
+    def section_requires(self, section_id):
+        """这一话直接依赖哪些话（话级 DFS 的边，导出时算好）。"""
+        return self.dep.section_requires(section_id)
+
+    def section_required_by(self, section_id):
+        """这一话是哪些话的前置。"""
+        return self.dep.section_required_by(section_id)
+
     def parents_of(self, chapter_id):
         return self.dep.parent_chapters(chapter_id)
 

@@ -109,10 +109,26 @@ def main():
           "cleared=%s" % rows[int(target)].get("cleared"))
     check("回退后仍然一致", not inconsistent(editor), str(inconsistent(editor)[:3]))
 
-    # ---- 再补回来 → 章节重新变已通
+    # ---- 补回第一话：精准操作，只通这一话，后面的保持未通
     editor.apply([{"op": "section.set", "sectionId": sections[0], "cleared": True}])
+    srows = {int(r["sectionId"]): r for r in editor.state["userSectionList"]}
+    check("补回第一话只通第一话",
+          (srows.get(sections[0]) or {}).get("cleared") is True
+          and not any((srows.get(sid) or {}).get("cleared") for sid in sections[1:]),
+          str([(sid, (srows.get(sid) or {}).get("cleared")) for sid in sections]))
     rows = {int(r["chapterId"]): r for r in editor.state["userChapterList"]}
-    check("补回小节后章节重新已通", rows[int(target)].get("cleared") is True)
+    check("章节仍为未通（后面几话还没补）",
+          rows[int(target)].get("cleared") is not True,
+          str(rows[int(target)].get("cleared")))
+
+    # ---- 点最后一话 → DFS 按依赖顺序补全整章
+    editor.apply([{"op": "section.set", "sectionId": sections[-1], "cleared": True}])
+    srows = {int(r["sectionId"]): r for r in editor.state["userSectionList"]}
+    check("点最后一话会自动补全前面的小节",
+          all((srows.get(sid) or {}).get("cleared") for sid in sections),
+          str([(sid, (srows.get(sid) or {}).get("cleared")) for sid in sections]))
+    rows = {int(r["chapterId"]): r for r in editor.state["userChapterList"]}
+    check("补全后章节重新已通", rows[int(target)].get("cleared") is True)
 
     # ---- 批量操作也保持一致
     editor2 = open_editor("chapters-bulk")

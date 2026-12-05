@@ -112,14 +112,9 @@ class DepGraph:
         return _ids(gate.get("allOfChapters"))
 
     def child_chapters(self, chapter_id):
-        """直接后继章（反向查询）。"""
-        target = int(chapter_id)
-        out = []
-        for key, node in self.chapters.items():
-            gate = node.get("gate") or {}
-            if target in _ids(gate.get("allOfChapters")):
-                out.append(int(key))
-        return sorted(out)
+        """直接后继章。反向边在导出时已算好并写进 unlocks.chapters，这里 O(1)。"""
+        node = self.chapter(chapter_id) or {}
+        return _ids((node.get("unlocks") or {}).get("chapters"))
 
     def ancestors_of(self, chapter_id):
         """全部前置章（递归，多个父时全走），近的在前。"""
@@ -318,6 +313,17 @@ class DepGraph:
     def unlock_sections(self, section_id):
         node = self.section(section_id) or {}
         return _ids((node.get("unlocks") or {}).get("sections"))
+
+    # ------------------------------------------- 话级依赖（DFS 用，导出时算好）
+    def section_requires(self, section_id):
+        """这一话直接依赖哪些话（要它们全通）。O(1) 查表。"""
+        node = self.section(section_id) or {}
+        return _ids(node.get("requires"))
+
+    def section_required_by(self, section_id):
+        """这一话是哪些话的前置。O(1) 查表。"""
+        node = self.section(section_id) or {}
+        return _ids(node.get("requiredBy"))
 
     def unlock_quests(self, section_id):
         node = self.section(section_id) or {}
