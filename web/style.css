@@ -1021,14 +1021,12 @@ svg.lr-map-edges path.on { stroke: #8f6bd6; }
 .btSplit { display: flex; gap: 12px; align-items: flex-start; }
 .btSplitTree { flex: 1 1 auto; min-width: 0; }
 .btSplitSide {
-  flex: 0 0 300px; position: sticky; top: 8px;
+  flex: 0 0 260px; min-width: 260px; position: sticky; top: 8px;
   max-height: calc(100vh - 160px); overflow: auto;
   border: 1px solid var(--line); border-radius: 10px; background: #16121f;
   padding: 10px 12px; font-size: 12px;
 }
-.btSplitSide:empty { display: none; }
-.btSplitSide:empty + * { }
-@media (max-width: 900px) {
+@media (max-width: 700px) {
   .btSplit { flex-direction: column; }
   .btSplitSide { flex: 1 1 auto; position: static; width: 100%; max-height: none; }
 }
@@ -1058,3 +1056,20 @@ svg.lr-map-edges path.on { stroke: #8f6bd6; }
 .btReqIcon { flex: none; font-weight: 700; }
 .btReqText { flex: 1 1 auto; line-height: 1.5; }
 .btSide-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 10px; }
+
+
+/* 树容器在 flex 里不能无限撑宽，否则会把侧栏挤到下一行 */
+.btSplitTree .bt-wrap { width: 100%; min-width: 0; }
+.btSplitTree .lr-map-scroll { max-height: 620px; }
+/* 侧栏始终在右侧，不被内容宽度顶掉 */
+.btSplit { flex-wrap: nowrap; }
+.btSplitSide { align-self: flex-start; }
+
+
+/* 侧栏始终占位：空的时候也保留 300px，避免点节点后树被压缩、详情被推出去 */
+.btSplitSide { display: block; }
+.btSplitSide:empty::before {
+  content: '点左侧节点查看详情';
+  color: var(--muted); font-size: 12px;
+}
+.btSplitSide:empty { display: block; }

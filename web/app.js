@@ -4258,6 +4258,31 @@ function renderSectionDetail() {
   // 整页 render() 会重建 innerHTML，树的滚动位置和 details 的展开状态都会丢。
   // 这里先记下树的 scrollLeft/scrollTop，换完内容再写回去。
 
+  // 分支选择块重画：只换这一块 innerHTML，保留外层的展开状态与滚动位置
+  function refreshChoiceBody(holder) {
+    if (!holder || !S.eventSel) { return Promise.resolve(); }
+    return api('/api/view/event?key=' + encodeURIComponent(S.eventSel)).then(function (d) {
+      if (!d.branch) { return; }
+      holder.innerHTML = branchChoicesBodyHtml(d.branch);
+      bindChoiceButtons(d.branch);
+    });
+  }
+
+  function bindChoiceButtons(branch) {
+    var eventId = branch.eventId;
+    $('main').querySelectorAll('[data-bt-choice]').forEach(function (b) {
+      if (b.dataset.bound) { return; }
+      b.dataset.bound = '1';
+      b.addEventListener('click', function () {
+        var holder = b.closest('[data-ev-choice-body]');
+        edit([{ op: 'branch.choice', eventId: eventId,
+                alternativeId: Number(b.getAttribute('data-bt-choice')),
+                cleared: b.getAttribute('data-bt-value') === '1' }],
+             function () { return refreshChoiceBody(holder); });
+      });
+    });
+  }
+
   function refreshEventTree() {
     var scroller = $('main').querySelector('.lr-map-scroll');
     var scrollLeft = scroller ? scroller.scrollLeft : 0;
@@ -4446,6 +4471,19 @@ function renderSectionDetail() {
   // 一个 storyId 对应剧情里的一次选择，选项编号在各组之间是连续的但含义独立。
   function branchChoicesHtml(branch) {
     if (!branch) { return ''; }
+    var groupCount = 0;    var seenKey = {};    Object.keys(branch.points).forEach(function (k) {      var n = branch.points[k];      if (!n.choices || !n.choices.length) { return; }      var key = n.storyId || ('q' + n.questBattleId);      if (seenKey[key]) { return; }      seenKey[key] = 1;      groupCount += 1;    });    if (!groupCount) {      return '<section class="panel"><h2>分支选择</h2>'        + '<p class="small">这个活动没有选项分支，它的门控是道具与前置关卡。</p></section>';
+    }
+
+    var html = '<section class="panel"><h2>分支选择 <span class="tag">'
+      + groupCount + ' 处</span></h2>'
+      + '<p class="small">每一处选择对应剧情里的一个分歧点。游戏里选定后可以花道具重选，'
+      + '所以历史选择会保留——一处选择过的选项都算数。</p>'
+      + '<div data-ev-choice-body>' + branchChoicesBodyHtml(branch) + '</div>';
+    return html + '</section>';
+  }
+
+  // 只有数据体，局部刷新用
+  function branchChoicesBodyHtml(branch) {
     var groups = [];
     var byStory = {};
     Object.keys(branch.points).forEach(function (k) {
@@ -4453,16 +4491,9 @@ function renderSectionDetail() {
       if (!n.choices || !n.choices.length) { return; }
       var key = n.storyId || ('q' + n.questBattleId);
       if (!byStory[key]) {
-        byStory[key] = {
-          key: key,
-          storyId: n.storyId,
-          storyTitle: n.storyTitle,
-          questBattleId: n.questBattleId,
-          partNo: n.partNo,
-          title: n.title,
-          choices: [],
-          chosen: [],
-        };
+        byStory[key] = { key: key, storyId: n.storyId, storyTitle: n.storyTitle,
+          questBattleId: n.questBattleId, partNo: n.partNo, title: n.title,
+          choices: [], chosen: [] };
         groups.push(byStory[key]);
       }
       var grp = byStory[key];
@@ -4476,20 +4507,11 @@ function renderSectionDetail() {
         }
       });
     });
-    if (!groups.length) {
-      return '<section class="panel"><h2>分支选择</h2>'
-        + '<p class="small">这个活动没有选项分支，它的门控是道具与前置关卡。</p></section>';
-    }
     groups.sort(function (a, b) {
       return (a.partNo || 0) - (b.partNo || 0)
         || (a.choices[0] ? a.choices[0].id : 0) - (b.choices[0] ? b.choices[0].id : 0);
     });
-
-    var html = '<section class="panel"><h2>分支选择 <span class="tag">'
-      + groups.length + ' 处</span></h2>'
-      + '<p class="small">每一处选择对应剧情里的一个分歧点。游戏里选定后可以花道具重选，'
-      + '所以历史选择会保留——一处选择过的选项都算数。</p>';
-
+    var html = '';
     groups.forEach(function (g, index) {
       var label = (g.storyTitle ? g.storyTitle + ' · ' : '') + (g.title || '');
       var isFirst = index === 0;
@@ -4627,6 +4649,44 @@ function renderSectionDetail() {
       });
     });
     return byAlt;
+  }
+
+  // 关卡与剧情小节合成一页：一个小节就是一个剧情节点，它下面的关卡是实际进度。
+  // 非分支活动没有剧情树，靠这一页管理。
+  function eventQuestSectionHtml(key, sections, quests) {
+    if (!quests || !quests.length) {
+      return '<section class="panel"><h2>关卡与剧情</h2>'
+        + '<p class="small">这个活动没有战斗关卡。</p></section>';
+    }
+    var bySection = {};
+    (sections || []).forEach(function (s) { bySection[s.sectionId] = s; });
+    var grouped = {};
+    var order = [];
+    quests.forEach(function (q) {
+      var sid = q.sectionId == null ? 'none' : String(q.sectionId);
+      if (!grouped[sid]) { grouped[sid] = []; order.push(sid); }
+      grouped[sid].push(q);
+    });
+
+    var html = '<section class="panel"><h2>关卡与剧情 <span class="small">'
+      + quests.length + ' 关 / ' + (sections || []).length + ' 小节</span></h2>'
+      + '<p class="small">每个小节对应剧情里的一个节点，它下面的关卡就是这一段的进度。</p>';
+
+    order.forEach(function (sid, index) {
+      var rows = grouped[sid];
+      var sec = bySection[sid] || {};
+      var doneCount = rows.filter(function (q) { return q.cleared; }).length;
+      var title = sec.label || rows[0].label || ('#' + sid);
+      html += '<details class="tree" data-key="evSec' + esc(sid) + '"'
+        + openState('eventQuest', sid, index === 0) + '>'
+        + '<summary><b>' + esc(title) + '</b> '
+        + '<span class="small">' + (sec.group ? esc(sec.group) + ' · ' : '')
+        + '关卡 ' + doneCount + '/' + rows.length
+        + (sec.cleared ? ' · 小节已通' : '')
+        + '</span></summary><div class="treeBody">'
+        + eventQuestTable(key, rows) + '</div></details>';
+    });
+    return html + '</section>';
   }
 
   function eventQuestTable(key, quests) {
