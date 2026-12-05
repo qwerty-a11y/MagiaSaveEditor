@@ -144,6 +144,22 @@ def build_branch_section(root, scenario_dir, id_of):
                 "count": id_of(part.get("questBattleCount")),
                 "itemId": part.get("itemId"),
             })
+        # 活动道具：分部门票 + 重打消耗的角色碎片。去重后带名称与图标，
+        # 界面直接显示中文名和贴图，不要甩 ID。
+        items = {}
+        for part in parts:
+            item_id = part.get("itemId")
+            if item_id:
+                items[item_id] = {"itemId": item_id, "use": "part",
+                                  "label": part.get("name"),
+                                  "quantity": part.get("count")}
+        for point in points.values():
+            replay = point.get("replay") or {}
+            item_id = replay.get("itemId")
+            if item_id:
+                items.setdefault(item_id, {"itemId": item_id, "use": "replay",
+                                           "label": None,
+                                           "quantity": replay.get("quantity")})
         event_row = event.get("event") or {}
         out[str(eid)] = {
             "eventId": eid,
@@ -152,6 +168,7 @@ def build_branch_section(root, scenario_dir, id_of):
             "endAt": event_row.get("endAt"),
             "startStoryId": event_row.get("startStoryId"),
             "parts": parts,
+            "items": sorted(items.values(), key=lambda x: x["itemId"]),
             "points": points,
         }
     return out

@@ -4161,8 +4161,10 @@ class Editor:
     def _op_branch_item(self, profile, op, _force, extra):
         """改活动道具数量。
 
-        分支活动的道具既是门票（解锁分部）也是重打消耗（角色碎片），
-        所以要在活动详情页直接改。
+        所有活动都用这一条：活动的兑换券、奖章、钥匙、角色碎片都在
+        userItemList 里，改数量就是改那一行的 quantity。
+        分支活动的道具额外承担"解锁分部 / 重打消耗"的作用，
+        所以改完要重跑推导（道具不足时相关节点会重新上锁）。
         """
         item_id = op.get("itemId")
         if not item_id:
@@ -4620,12 +4622,55 @@ class Editor:
         }
         if entry.get("family") == "arena":
             payload["arena"] = self._arena_detail()
-        # 分支活动：剧情树 + 选项 + 条件 + 所需道具
+        # 分支活动：剧情树 + 选项 + 条件
         if entry.get("eventId") is not None:
             tree = self.branch_detail(int(entry.get("eventId")))
             if tree is not None:
                 payload["branch"] = tree
+        # 活动道具：所有活动都要有。按 item-groups 的 activityId 关联，
+        # 没有关联道具的活动返回空列表（界面显示"这个活动没有专属道具"）。
+        if entry.get("eventId") is not None:
+            payload["activityItems"] = self.activity_items(int(entry.get("eventId")))
         return payload
+
+    def activity_items(self, event_id):
+        """这个活动用到的道具，带名称、图标、当前持有量。
+
+        关联来自 item-groups.json 的 activityId 字段（1139 个道具带这个字段，
+        覆盖 471 个活动）。编辑器收录的活动里 153 个能对上。
+        """
+        groups = self.item_layout().get("items") or {}
+        meta = self.catalog.data.get("items") or {}
+        rows = []
+        for item_id, info in groups.items():
+            if info.get("activityId") is None:
+                continue
+            if int(info["activityId"]) != int(event_id):
+                continue
+            row_meta = meta.get(item_id) or {}
+            base = str(item_id).lower()
+            rows.append({
+                "itemId": item_id,
+                "name": row_meta.get("name") or item_id,
+                "unit": row_meta.get("unit"),
+                "desc": row_meta.get("desc") or row_meta.get("short"),
+                "family": info.get("familyLabel"),
+                "group": info.get("groupLabel"),
+                "have": self._item_quantity_of(item_id),
+                "icon": (self._asset_url("items", base + ".png")
+                         or self._asset_url("branch-items", base + ".png")),
+            })
+        rows.sort(key=lambda r: (r["family"] or "", r["itemId"]))
+        return rows
+
+    def _item_quantity_of(self, item_id):
+        for row in self.rows("userItemList"):
+            if str(row.get("itemId")) == str(item_id):
+                try:
+                    return int(row.get("quantity") or 0)
+                except (TypeError, ValueError):
+                    return 0
+        return 0
 
     def branch_detail(self, event_id):
         """分支活动的剧情树，供界面画图与编辑。
@@ -4674,7 +4719,9 @@ class Editor:
                 "missing": [item for item in requirements if not item["ok"]],
             }
 
-        # 需要哪些道具：分部门票 + 重打消耗，去重后带上当前持有量
+        # 需要哪些道具：分部门票 + 重打消耗，去重后带上名称、图标与持有量。
+        # 界面显示中文名和贴图，ID 只留作内部键。
+        item_meta = self.catalog.data.get("items") or {}
         items = {}
         for part in event.get("parts") or []:
             item_id = part.get("itemId")
@@ -4685,12 +4732,22 @@ class Editor:
         for point in (event.get("points") or {}).values():
             replay = point.get("replay") or {}
             if replay.get("itemId"):
-                items[replay["itemId"]] = {
+                items.setdefault(replay["itemId"], {
                     "itemId": replay["itemId"], "use": "replay",
                     "label": None, "quantity": replay.get("quantity"),
-                }
+                })
         for item in items.values():
             item["have"] = branch._item_quantity(item["itemId"])
+            meta = item_meta.get(item["itemId"]) or {}
+            item["name"] = meta.get("name") or item["itemId"]
+            item["unit"] = meta.get("unit")
+            item["desc"] = meta.get("desc") or meta.get("short")
+            # 图标先找专用的活动道具图，再退回通用道具图。
+            # 有些活动从未在私服开启，客户端里没有它们的贴图——
+            # 那时 icon 为 None，界面用文字占位，不显示破图。
+            base = str(item["itemId"]).lower()
+            item["icon"] = (self._asset_url("branch-items", base + ".png")
+                            or self._asset_url("items", base + ".png"))
 
         return {
             "eventId": event_id,

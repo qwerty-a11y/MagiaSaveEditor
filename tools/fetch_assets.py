@@ -33,7 +33,7 @@ def copy_all(pairs):
     copied = 0
     missing = []
     for source, target in pairs:
-        if not os.path.isfile(source):
+        if not source or not os.path.isfile(source):
             missing.append(target)
             continue
         os.makedirs(os.path.dirname(target), exist_ok=True)
@@ -50,7 +50,9 @@ def main(argv=None):
 
     root = args.data_root
     native = os.path.join(root, "madomagi", "resource", "image_native")
-    web = os.path.join(root, "magica", "resource", "image_web", "item", "main")
+    # 道具图散在 item/ 的多个子目录里（main / event / gacha / reward / set / frame），
+    # 只扫 main 会漏掉活动道具与扭蛋券。这里一次建全量索引，按文件名找。
+    web = os.path.join(root, "magica", "resource", "image_web", "item")
     catalog = load_catalog()
 
     groups = []
@@ -81,10 +83,23 @@ def main(argv=None):
                             os.path.join(ASSETS, "pieces", "%s.png" % piece_id)))
     groups.append(("pieces", piece_pairs))
 
+    # 道具图按文件名建索引。除了 image_web/item/ 下的子目录，
+    # 再兜一层整个 image_web —— 有些活动道具不在 item/ 里。
+    item_index = {}
+    for base_dir, _dirs, files in os.walk(web):
+        for name in files:
+            if name.endswith(".png"):
+                item_index.setdefault(name.lower(), os.path.join(base_dir, name))
+    web_root = os.path.dirname(os.path.dirname(web))
+    for base_dir, _dirs, files in os.walk(web_root):
+        for name in files:
+            if name.endswith(".png"):
+                item_index.setdefault(name.lower(), os.path.join(base_dir, name))
     item_pairs = []
     for code in catalog["items"]:
-        item_pairs.append((os.path.join(web, "%s.png" % code.lower()),
-                           os.path.join(ASSETS, "items", "%s.png" % code.lower())))
+        name = "%s.png" % code.lower()
+        item_pairs.append((item_index.get(name),
+                           os.path.join(ASSETS, "items", name)))
     groups.append(("items", item_pairs))
 
     legacy = os.path.join(ASSETS, "chara")
@@ -103,7 +118,13 @@ def main(argv=None):
                 if os.path.isfile(path):
                     size += os.path.getsize(path)
         total_bytes += size
-        report[name] = {"total": len(pairs), "copied": copied, "missing": len(missing),
+        # copied 是本次新拷的；磁盘上已有的不重复计。
+        # 这里再报一次「磁盘实际有多少」，避免滚动累加造成误读。
+        on_disk = 0
+        if os.path.isdir(folder):
+            on_disk = len([e for e in os.listdir(folder) if e.endswith(".png")])
+        report[name] = {"total": len(pairs), "copied": copied,
+                        "missing": len(missing), "onDisk": on_disk,
                         "bytes": size, "missingSample": missing[:10]}
         print("%-8s 复制 %4d / %4d，缺失 %3d，%.1f MB" % (name, copied, len(pairs), len(missing), size / 1048576.0))
 

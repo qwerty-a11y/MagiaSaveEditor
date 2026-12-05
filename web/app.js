@@ -6,6 +6,7 @@
     spiritSel: null, pieceSel: null, deckSel: null, chapterMap: null, sectionSel: null,
     questTab: 'normal',
     branchPoint: null,
+    evTab: 'overview',
     pieceFilter: { rank: '', type: '', limit: '', charaId: '', sort: '', order: 'desc', keyword: '' },
     itemsNav: { family: null, group: null }, open: {} };
 
@@ -4194,96 +4195,104 @@ function renderSectionDetail() {
 
   // ---------------------------------------------------------------- 分支活动剧情树
   //
-  // 数据来自 /api/view/event 的 branch 段：节点带 pointX/pointY 与连线，
-  // 选项文本从客户端剧情脚本里提取过。这里只负责画图和交互。
-  //
-  // 状态三分：已通关（实心）/ 可打（描边）/ 锁定（灰）。
-  // 有非 quest 依赖的节点额外标注（菱形 = 分支选择，道具图标 = 需要道具）。
+  // 复刻主线的 lr-map 结构（章节地图用的是同一套）：绝对定位的按钮节点 +
+  // SVG 连线 + 按格子铺开的滚动容器。数据里的 pointX/pointY 就是格子坐标。
+
+  var BT_CELL_W = 132, BT_CELL_H = 96, BT_PAD = 24;
+  var BT_NODE_W = 150, BT_NODE_H = 94;
+
+  function activityItemsHtml(items) {
+    if (!items || !items.length) {
+      return '<section class="panel"><h2>活动道具</h2>'
+        + '<p class="small">这个活动在数据里没有关联道具。</p></section>';
+    }
+    var html = '<section class="panel"><h2>活动道具 <span class="tag">'
+      + items.length + ' 种</span></h2>'
+      + '<p class="small">改数量即时生效。活动道具通常是兑换券、奖章、钥匙与角色碎片——'
+      + '它们既是活动门票，也是兑换素材。</p>'
+      + '<table class="miniTable"><thead><tr><th>道具</th><th>分类</th>'
+      + '<th>说明</th><th>当前持有</th></tr></thead><tbody>';
+    items.forEach(function (item) {
+      var icon = item.icon
+        ? '<img class="itemIcon" src="' + esc(item.icon) + '" alt="">'
+        : '<span class="itemIcon itemIconNone" title="游戏数据里没有这张图"></span>';
+      html += '<tr><td><div class="itemCell">' + icon
+        + '<span>' + esc(item.name || item.itemId) + '</span></div></td>'
+        + '<td class="small">' + esc(item.family || '—') + '</td>'
+        + '<td class="small">' + esc(item.desc || '—') + '</td>'
+        + '<td><input class="num" type="number" min="0" data-ai-item="'
+        + esc(item.itemId) + '" value="' + esc(item.have) + '">'
+        + ' <span class="small">' + esc(item.unit || '') + '</span></td></tr>';
+    });
+    return html + '</tbody></table></section>';
+  }
 
   function branchTreeHtml(branch) {
     if (!branch || !branch.points) { return ''; }
     var nodes = Object.keys(branch.points).map(function (k) { return branch.points[k]; });
-    if (!nodes.length) { return ''; }
+    if (!nodes.length) { return '<p class="small">这个活动没有剧情节点。</p>'; }
 
-    // 坐标归一化：数据里 x/y 是格子坐标，换成正交布局
-    var xs = nodes.map(function (n) { return n.x == null ? 0 : n.x; });
-    var ys = nodes.map(function (n) { return n.y == null ? 0 : n.y; });
-    var minX = Math.min.apply(null, xs), maxX = Math.max.apply(null, xs);
-    var minY = Math.min.apply(null, ys), maxY = Math.max.apply(null, ys);
-    var spanX = Math.max(1, maxX - minX), spanY = Math.max(1, maxY - minY);
-    var pad = 34, cellW = 62, cellH = 46;
-    var width = pad * 2 + spanX * cellW, height = pad * 2 + spanY * cellH;
-
-    // pointId -> node，用来画连线（connects 存的是 pointId）
     var byPoint = {};
     nodes.forEach(function (n) { if (n.pointId != null) { byPoint[n.pointId] = n; } });
+    function px(n) { return ((n.x || 1) - 1) * BT_CELL_W + BT_PAD; }
+    function py(n) { return ((n.y || 1) - 1) * BT_CELL_H + BT_PAD; }
 
-    function px(n) { return pad + ((n.x == null ? 0 : n.x) - minX) * cellW; }
-    function py(n) { return pad + ((n.y == null ? 0 : n.y) - minY) * cellH; }
-
-    var lines = [];
+    var maxX = 0, maxY = 0;
     nodes.forEach(function (n) {
-      (n.connects || []).forEach(function (target) {
-        var to = byPoint[target];
-        if (!to) { return; }
-        lines.push('<line x1="' + px(n) + '" y1="' + py(n) + '" x2="' + px(to)
-          + '" y2="' + py(to) + '" class="btEdge' + (n.cleared && to.cleared ? ' done' : '')
-          + '"/>');
+      maxX = Math.max(maxX, px(n) + BT_NODE_W);
+      maxY = Math.max(maxY, py(n) + BT_NODE_H);
+    });
+
+    var edges = '';
+    nodes.forEach(function (n) {
+      (n.connects || []).forEach(function (targetId) {
+        var target = byPoint[targetId];
+        if (!target) { return; }
+        edges += '<line x1="' + (px(n) + BT_NODE_W / 2) + '" y1="' + (py(n) + BT_NODE_H / 2)
+          + '" x2="' + (px(target) + BT_NODE_W / 2) + '" y2="' + (py(target) + BT_NODE_H / 2) + '"'
+          + (n.cleared ? ' class="on"' : '') + '/>';
       });
     });
 
-    var shapes = nodes.map(function (n) {
-      var cls = 'btNode';
-      if (n.cleared) { cls += ' done'; }
-      else if (n.open) { cls += ' open'; }
-      else { cls += ' locked'; }
-      if (n.hidden) { cls += ' hidden'; }
-      var cx = px(n), cy = py(n), r = 9;
-      var shape;
-      if (n.branch) {
-        // 分支选择点：菱形
-        shape = '<polygon points="' + cx + ',' + (cy - r) + ' ' + (cx + r) + ',' + cy
-          + ' ' + cx + ',' + (cy + r) + ' ' + (cx - r) + ',' + cy + '" class="' + cls + '"/>';
-      } else if (n.replay) {
-        // 可重打：圆角矩形
-        shape = '<rect x="' + (cx - r) + '" y="' + (cy - r) + '" width="' + (r * 2)
-          + '" height="' + (r * 2) + '" rx="3" class="' + cls + '"/>';
-      } else {
-        shape = '<circle cx="' + cx + '" cy="' + cy + '" r="' + r + '" class="' + cls + '"/>';
-      }
-      // 非 quest 依赖：右上角加一个小标记
+    var html = '<div class="lr-map-scroll"><div class="lr-map-canvas" style="width:'
+      + maxX + 'px;height:' + maxY + 'px">'
+      + '<svg class="lr-map-edges" width="' + maxX + '" height="' + maxY + '">' + edges + '</svg>';
+
+    nodes.forEach(function (n) {
+      var cls = 'lr-map-node' + (n.cleared ? ' lr-clear' : (n.open ? ' lr-new' : ' lr-locked'));
       var kinds = {};
       (n.requirements || []).forEach(function (r) { kinds[r.kind] = true; });
-      var badge = '';
-      if (kinds.alternative) {
-        badge += '<text x="' + (cx + r + 3) + '" y="' + (cy - r) + '" class="btBadge">选</text>';
-      }
-      if (kinds.item) {
-        badge += '<text x="' + (cx + r + 3) + '" y="' + (cy - r + (kinds.alternative ? 10 : 0)) + '" class="btBadge">道</text>';
-      }
-      return '<g class="btGroup" data-bt-node="' + esc(String(n.questBattleId)) + '">'
-        + shape + badge
-        + '<title>' + esc(branchNodeTitle(n)) + '</title></g>';
+      if (kinds.alternative) { cls += ' bt-need-choice'; }
+      if (kinds.item) { cls += ' bt-need-item'; }
+      if (n.branch) { cls += ' bt-branch'; }
+      if (n.hidden) { cls += ' bt-hidden'; }
+      var status = n.cleared ? '已通关' : (n.open ? '可打' : '未解锁');
+      html += '<button type="button" class="' + cls + '" data-bt-node="' + esc(n.questBattleId)
+        + '" style="left:' + px(n) + 'px;top:' + py(n) + 'px" title="'
+        + esc(branchNodeTitle(n)) + '">'
+        + '<span class="lr-node-label">' + esc((n.storyTitle || n.title || ('#' + n.questBattleId))) + '</span>'
+        + '<span class="lr-node-status">' + esc(status) + '</span></button>';
     });
-
-    return '<div class="branchTree" data-bt-tree>' +
-      '<svg viewBox="0 0 ' + width + ' ' + height + '" width="' + width + '" height="' + height + '">'
-      + lines.join('') + shapes.join('') + '</svg></div>'
-      + '<div class="branchLegend small">'
+    html += '</div></div>';
+    html += '<div class="branchLegend small">'
       + '<span><i class="btDot done"></i>已通关</span>'
       + '<span><i class="btDot open"></i>可打</span>'
-      + '<span><i class="btDot locked"></i>锁定</span>'
-      + '<span><i class="btDiamond"></i>分支选择</span>'
-      + '<span>选 = 需选分支，道 = 需道具</span>'
+      + '<span><i class="btDot locked"></i>未解锁</span>'
+      + '<span><i class="btDiamond"></i>分支选择点</span>'
+      + '<span>角标「选」= 需选分支，「道」= 需道具</span>'
       + '</div>';
+    return html;
   }
 
   function branchNodeTitle(n) {
     var parts = [];
-    parts.push((n.storyTitle || '') + ' ' + (n.title || '') + ' (' + n.questBattleId + ')');
-    if (n.cleared) { parts.push('已通关'); }
-    else if (n.open) { parts.push('可打'); }
-    else { parts.push('未解锁'); }
+    parts.push((n.storyTitle || '') + (n.title ? ' ' + n.title : '') + ' (#' + n.questBattleId + ')');
+    parts.push(n.cleared ? '已通关' : (n.open ? '可打' : '未解锁'));
+    if (n.choices && n.choices.length) {
+      parts.push('选项：' + n.choices.map(function (c) {
+        return c.alternativeId + '. ' + (c.text || '—');
+      }).join(' / '));
+    }
     if (n.missing && n.missing.length) {
       parts.push('缺：' + n.missing.map(function (m) { return m.text; }).join('；'));
     }
@@ -4292,13 +4301,12 @@ function renderSectionDetail() {
 
   function branchChoicesHtml(branch) {
     if (!branch) { return ''; }
-    // 按 alternativeId 汇总：哪些选项已选、对应哪些节点
     var byAlt = {};
     Object.keys(branch.points).forEach(function (k) {
       var n = branch.points[k];
       (n.choices || []).forEach(function (c) {
         if (!byAlt[c.alternativeId]) {
-          byAlt[c.alternativeId] = { id: c.alternativeId, text: c.text, count: 0, nodes: [] };
+          byAlt[c.alternativeId] = { id: c.alternativeId, text: c.text, nodes: [] };
         }
         if (c.text) { byAlt[c.alternativeId].text = c.text; }
         byAlt[c.alternativeId].nodes.push(n.questBattleId);
@@ -4306,21 +4314,25 @@ function renderSectionDetail() {
     });
     var alts = Object.keys(byAlt).map(function (k) { return byAlt[k]; })
       .sort(function (a, b) { return a.id - b.id; });
-    if (!alts.length) { return ''; }
+    if (!alts.length) {
+      return '<section class="panel"><h2>分支选择</h2>'
+        + '<p class="small">这个活动没有选项分支——它的门控是道具与前置关卡。</p></section>';
+    }
     var html = '<section class="panel"><h2>分支选择 <span class="tag">'
       + alts.length + ' 个</span></h2>'
-      + '<p class="small">点「选中」记录该分支已选，点「撤销」清零。'
-      + '游戏里选定后可以花道具重选，所以历史选择会保留（两个分支都算选过）。</p>'
-      + '<table class="miniTable"><thead><tr><th>选项</th><th>选项文本</th>'
+      + '<p class="small">「选中」记录该分支已选，「撤销」清零。游戏里选定后可以花道具重选，'
+      + '所以历史选择会保留——两个分支都算选过。</p>'
+      + '<table class="miniTable"><thead><tr><th>选项</th><th>内容</th>'
       + '<th>状态</th><th>操作</th></tr></thead><tbody>';
     alts.forEach(function (a) {
       var chosen = (branch.alternatives[String(a.id)] || 0) > 0;
-      html += '<tr><td>' + a.id + '</td>'
-        + '<td>' + esc(a.text || '（无文本）') + '</td>'
+      html += '<tr><td class="num">' + a.id + '</td>'
+        + '<td>' + esc(a.text || '（剧情脚本里没有这条选项的文本）') + '</td>'
         + '<td>' + (chosen ? '<span class="tag ok">已选</span>'
                            : '<span class="tag">未选</span>') + '</td>'
         + '<td><button class="mini" data-bt-choice="' + a.id + '" data-bt-value="1">选中</button> '
-        + '<button class="mini" data-bt-choice="' + a.id + '" data-bt-value="0">撤销</button></td></tr>';
+        + '<button class="mini" data-bt-choice="' + a.id + '" data-bt-value="0"'
+        + (chosen ? '' : ' disabled') + '>撤销</button></td></tr>';
     });
     return html + '</tbody></table></section>';
   }
@@ -4332,13 +4344,19 @@ function renderSectionDetail() {
       + '<p class="small">分部解锁道具与重打消耗的角色碎片。改数量即时生效，'
       + '道具不足时相关节点会重新上锁。</p>'
       + '<table class="miniTable"><thead><tr><th>道具</th><th>用途</th>'
-      + '<th>参考数量</th><th>当前持有</th></tr></thead><tbody>';
+      + '<th>说明</th><th>参考</th><th>当前持有</th></tr></thead><tbody>';
     branch.items.forEach(function (item) {
-      html += '<tr><td class="small">' + esc(item.itemId) + '</td>'
-        + '<td>' + (item.use === 'part' ? '分部解锁' : '重打消耗') + '</td>'
-        + '<td class="small">' + esc(item.quantity == null ? '—' : item.quantity) + '</td>'
+      var icon = item.icon
+        ? '<img class="itemIcon" src="' + esc(item.icon) + '" alt="">'
+        : '<span class="itemIcon itemIconNone"></span>';
+      html += '<tr><td><div class="itemCell">' + icon
+        + '<span>' + esc(item.name || item.itemId) + '</span></div></td>'
+        + '<td class="small">' + (item.use === 'part' ? '分部解锁' : '重打消耗') + '</td>'
+        + '<td class="small">' + esc(item.desc || '—') + '</td>'
+        + '<td class="num small">' + esc(item.quantity == null ? '—' : item.quantity) + '</td>'
         + '<td><input class="num" type="number" min="0" data-bt-item="'
-        + esc(item.itemId) + '" value="' + esc(item.have) + '"></td></tr>';
+        + esc(item.itemId) + '" value="' + esc(item.have) + '">'
+        + ' <span class="small">' + esc(item.unit || '') + '</span></td></tr>';
     });
     return html + '</tbody></table></section>';
   }
@@ -4346,13 +4364,16 @@ function renderSectionDetail() {
   function branchPointHtml(branch, questId) {
     var n = branch.points[String(questId)];
     if (!n) { return ''; }
-    var html = '<section class="panel"><h2>' + esc(n.storyTitle || '')
-      + ' ' + esc(n.title || '') + ' <span class="tag">' + n.questBattleId + '</span>'
+    var html = '<section class="panel bt-detail"><h2>' + esc(n.storyTitle || '剧情')
+      + (n.title ? ' · ' + esc(n.title) : '')
+      + ' <span class="tag">#' + n.questBattleId + '</span>'
       + '<span class="spacer"></span><span class="small">'
       + (n.cleared ? '已通关' : n.open ? '可打' : '未解锁') + '</span></h2>';
     if (n.choices && n.choices.length) {
       html += '<div class="kvList"><div class="kv"><span>选项</span><strong>'
-        + n.choices.map(function (c) { return esc((c.alternativeId) + '. ' + (c.text || '—')); }).join(' ／ ')
+        + n.choices.map(function (c) {
+            return esc(c.alternativeId + '. ' + (c.text || '—'));
+          }).join(' ／ ')
         + '</strong></div></div>';
     }
     if (n.conditionTexts && n.conditionTexts.length) {
@@ -4371,15 +4392,15 @@ function renderSectionDetail() {
       html += '</tbody></table>';
     }
     if (n.replay) {
-      html += '<p class="small">重打需要 ' + esc(n.replay.itemId || '')
-        + ' ×' + esc(n.replay.quantity == null ? '?' : n.replay.quantity) + '</p>';
+      html += '<p class="small">重打需要「' + esc(n.replay.itemId || '')
+        + '」×' + esc(n.replay.quantity == null ? '?' : n.replay.quantity) + '</p>';
     }
     html += '<div class="row">'
       + '<button class="mini" data-bt-quest="' + n.questBattleId + '" data-bt-value="1"'
       + (n.open || n.cleared ? '' : ' disabled') + '>设为通关</button>'
       + '<button class="mini" data-bt-quest="' + n.questBattleId + '" data-bt-value="0"'
       + (n.cleared ? '' : ' disabled') + '>回退</button>'
-      + '<button class="mini" data-bt-close>收起详情</button>'
+      + '<button class="mini" data-bt-close>收起</button>'
       + '</div></section>';
     return html;
   }
@@ -4389,6 +4410,30 @@ function renderSectionDetail() {
     if (kind === 'item') { return '持有道具'; }
     if (kind === 'alternative') { return '选择分支'; }
     return kind;
+  }
+
+  // ---- 分支活动标签页
+  function btTab(key, label, current) {
+    return '<button class="mini' + (key === current ? ' on' : '') + '" data-ev-tab="'
+      + key + '">' + esc(label) + '</button>';
+  }
+
+  function branchAltIndex(branch) {
+    var byAlt = {};
+    Object.keys(branch.points).forEach(function (k) {
+      (branch.points[k].choices || []).forEach(function (c) {
+        byAlt[c.alternativeId] = true;
+      });
+    });
+    return byAlt;
+  }
+
+  function eventQuestTable(key, quests) {
+    if (!quests || !quests.length) { return '<p class="small">没有战斗关卡。</p>'; }
+    return '<table class="miniTable"><thead><tr><th>战斗</th><th>状态</th>'
+      + '<th>通关次数</th><th>首通奖励</th><th>任务条件</th><th>操作</th></tr></thead><tbody>'
+      + quests.map(function (q) { return eventQuestRow(key, q); }).join('')
+      + '</tbody></table>';
   }
 
   function eventGroupPanel(key, group, index) {
@@ -4447,18 +4492,90 @@ function renderSectionDetail() {
         + '<button class="mini" data-ev-op="event.reset" data-ev-scope="all">全部重置</button>'
         + '</div></section>';
 
-      // 分支活动：剧情树 + 选项 + 道具，放在分组表前面——它是这类活动的主视图
+      // ---- 全部活动统一用标签页 ----------------------------------------
+      // 一页堆到底太乱：每类活动都把自己那几个面板分别挂到一个标签下。
+      var evTab = S.evTab || 'overview';
+      var evTabs = [{ id: 'overview', label: '概览' }];
       if (d.branch) {
+        evTabs.push({ id: 'tree', label: '剧情树 (' + Object.keys(d.branch.points).length + ')' });
+        var chosenCount = Object.keys(d.branch.alternatives).filter(function (k) {
+          return (d.branch.alternatives[k] || 0) > 0;
+        }).length;
+        var altTotal = Object.keys(branchAltIndex(d.branch)).length;
+        if (altTotal) {
+          evTabs.push({ id: 'choice', label: '分支选择 (' + chosenCount + '/' + altTotal + ')' });
+        }
+      }
+      if (d.activityItems && d.activityItems.length) {
+        evTabs.push({ id: 'items', label: '活动道具 (' + d.activityItems.length + ')' });
+      }
+      if (d.groups.length) {
+        evTabs.push({ id: 'groups', label: '分组 (' + d.groups.length + ')' });
+      }
+      if (d.quests.length) {
+        evTabs.push({ id: 'quests', label: '关卡 (' + d.quests.length + ')' });
+      }
+      if (d.sections.length) {
+        evTabs.push({ id: 'sections', label: '剧情小节 (' + d.sections.length + ')' });
+      }
+      if (d.arena) {
+        evTabs.push({ id: 'arena', label: '竞技场' });
+      }
+      // 只有一个标签时不显示标签条
+      if (evTabs.length > 1) {
+        html += '<div class="row tabs">' + evTabs.map(function (t) {
+          return '<button class="mini' + (t.id === evTab ? ' on' : '') + '" data-ev-tab="'
+            + t.id + '">' + esc(t.label) + '</button>';
+        }).join('') + '</div>';
+      } else {
+        evTab = evTabs[0].id;
+      }
+
+      // ---- 概览：状态 + 一键操作 + 分支选择（有的话放这里，省一个标签）
+      if (evTab === 'overview') {
+        if (d.branch) {
+          html += '<section class="panel"><h2>剧情树概览</h2>'
+            + '<p class="small">这个活动有 ' + Object.keys(d.branch.points).length
+            + ' 个剧情节点，位置与连线取自游戏数据。点上面的「剧情树」看完整地图。</p>'
+            + branchChoicesHtml(d.branch) + '</section>';
+        }
+        if (d.groups.length) {
+          html += '<section class="panel"><h2>按游戏内分组 <span class="tag">'
+            + d.groups.length + ' 组</span></h2>'
+            + '<p class="small">分组名取自游戏数据（每日塔按副本类型、集团战按难度档、'
+            + '分支活动按分部、魔女战按关卡类型），顺序与游戏内一致。</p>'
+            + '<p class="small">完整内容在「分组」标签页。</p></section>';
+        }
+        if (!d.branch && !d.groups.length && !d.activityItems.length) {
+          html += '<section class="panel"><h2>活动信息</h2>'
+            + '<p class="small">这个活动在数据里有小节与战斗，没有额外分组或道具。</p></section>';
+        }
+      }
+
+      // ---- 剧情树（仅分支活动）
+      if (evTab === 'tree' && d.branch) {
         html += '<section class="panel"><h2>剧情树 <span class="tag">'
           + Object.keys(d.branch.points).length + ' 个节点</span></h2>'
           + '<p class="small">节点位置与连线取自游戏数据（pointX / pointY / '
           + 'connectPointId）。悬停看条件，点击看详情。</p>'
           + branchTreeHtml(d.branch) + '</section>';
-        html += branchChoicesHtml(d.branch);
-        html += branchItemsHtml(d.branch);
       }
 
-      if (d.groups.length) {
+      // ---- 分支选择（仅分支活动）
+      if (evTab === 'choice' && d.branch) {
+        html += branchChoicesHtml(d.branch);
+      }
+
+      // ---- 活动道具（所有活动）
+      if (evTab === 'items') {
+        if (d.branch && d.branch.items && d.branch.items.length) {
+          html += branchItemsHtml(d.branch);
+        }
+        html += activityItemsHtml(d.activityItems);
+      }
+
+      // ---- 分组
+      if (evTab === 'groups' && d.groups.length) {
         html += '<section class="panel"><h2>按游戏内分组 <span class="tag">'
           + d.groups.length + ' 组</span></h2>'
           + '<p class="small">分组名取自游戏数据（每日塔按副本类型、集团战按难度档、'
@@ -4467,27 +4584,30 @@ function renderSectionDetail() {
           + '</section>';
       }
 
-      if (d.ungrouped.length) {
-        // 没有分组的活动（单档集团战、明日之柱等）直接把小节与战斗平铺出来
-        var flatTitle = d.groups.length ? '未归类战斗' : '章节与战斗';
-        html += '<section class="panel"><h2>' + flatTitle + ' <span class="small">'
-          + d.ungrouped.length + '</span></h2>';
-        if (!d.groups.length && d.sections.length) {
-          html += '<table class="miniTable"><thead><tr><th>剧情小节</th><th>状态</th>'
-            + '<th>可玩</th><th>操作</th></tr></thead><tbody>'
-            + d.sections.map(function (s) { return eventSectionRow(d.key, s); }).join('')
-            + '</tbody></table>';
-        }
-        html += '<table class="miniTable"><thead><tr><th>战斗</th><th>状态</th><th>通关次数</th>'
-          + '<th>首通奖励</th><th>任务条件</th><th>操作</th></tr></thead><tbody>'
-          + d.ungrouped.map(function (q) { return eventQuestRow(d.key, q); }).join('')
-          + '</tbody></table></section>';
-      } else if (!d.groups.length && d.sections.length) {
+      // ---- 关卡
+      if (evTab === 'quests') {
+        html += '<section class="panel"><h2>关卡 <span class="small">'
+          + d.quests.length + '</span></h2>'
+          + eventQuestTable(d.key, d.quests) + '</section>';
+      }
+
+      // ---- 剧情小节
+      if (evTab === 'sections' && d.sections.length) {
         html += '<section class="panel"><h2>剧情小节 <span class="small">'
           + d.sections.length + '</span></h2>'
           + '<table class="miniTable"><thead><tr><th>剧情小节</th><th>状态</th>'
           + '<th>可玩</th><th>操作</th></tr></thead><tbody>'
           + d.sections.map(function (s) { return eventSectionRow(d.key, s); }).join('')
+          + '</tbody></table></section>';
+      }
+
+      // ---- 未归类战斗
+      if (evTab === 'groups' && d.ungrouped.length) {
+        html += '<section class="panel"><h2>未归类战斗 <span class="small">'
+          + d.ungrouped.length + '</span></h2>'
+          + '<table class="miniTable"><thead><tr><th>战斗</th><th>状态</th><th>通关次数</th>'
+          + '<th>首通奖励</th><th>任务条件</th><th>操作</th></tr></thead><tbody>'
+          + d.ungrouped.map(function (q) { return eventQuestRow(d.key, q); }).join('')
           + '</tbody></table></section>';
       }
 
@@ -4596,6 +4716,13 @@ function renderSectionDetail() {
 
       // ---- 分支活动：点节点看详情
       var eventId = d.branch ? d.branch.eventId : null;
+      $('main').querySelectorAll('[data-ev-tab]').forEach(function (b) {
+        b.addEventListener('click', function () {
+          S.evTab = b.getAttribute('data-ev-tab');
+          S.branchPoint = null;
+          render();
+        });
+      });
       $('main').querySelectorAll('[data-bt-node]').forEach(function (g) {
         g.addEventListener('click', function () {
           S.branchPoint = Number(g.getAttribute('data-bt-node'));
@@ -4616,6 +4743,19 @@ function renderSectionDetail() {
           edit([{ op: 'branch.quest',
                   questBattleId: Number(b.getAttribute('data-bt-quest')),
                   cleared: b.getAttribute('data-bt-value') === '1' }]);
+        });
+      });
+      // 活动道具数量（所有活动都有）
+      $('main').querySelectorAll('[data-ai-item]').forEach(function (input) {
+        function commitActivityItem() {
+          var want = Number(input.value);
+          if (!isFinite(want) || want < 0) { return; }
+          edit([{ op: 'branch.item', itemId: input.getAttribute('data-ai-item'),
+                  quantity: Math.floor(want) }]);
+        }
+        input.addEventListener('change', commitActivityItem);
+        input.addEventListener('keydown', function (ev) {
+          if (ev.key === 'Enter') { commitActivityItem(); }
         });
       });
       // 道具数量：失焦或回车时提交
@@ -4835,6 +4975,7 @@ function renderSectionDetail() {
         b.addEventListener('click', function () {
           S.eventSel = b.getAttribute('data-event-open');
           S.branchPoint = null;
+          S.evTab = 'tree';
           render();
         });
       });
