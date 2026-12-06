@@ -121,7 +121,8 @@ def main():
     if lower is None:
         lower = [row for row in detail["siblings"] if row["rank"] == "RANK_1"][0]
     editor.apply([{"op": "card.swap", "userCardId": detail["userCardId"], "cardId": lower["cardId"]}])
-    after_swap = editor.chara_detail(user_card_id=detail["userCardId"])["card"]
+    # 换卡只改指针（userCardId），角色本身不变，所以按 charaId 查
+    after_swap = editor.chara_detail(chara_id=detail["charaId"])["card"]
     check("允许降星级换卡", str(after_swap["cardId"]) == str(lower["cardId"]),
           "%s -> %s" % (detail["card"]["cardId"], after_swap["cardId"]))
     check("降星后等级按新上限截断", after_swap["level"] <= (after_swap["maxLevel"] or 0),

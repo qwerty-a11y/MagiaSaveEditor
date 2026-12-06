@@ -98,6 +98,16 @@ class CharaBoard:
             self.store.state[table] = keep
         return removed
 
+    def _cards_of_chara(self, chara_id):
+        """这个角色名下的全部卡（含升星前留下的低星卡）。"""
+        out = []
+        for row in self.store.rows(self.TABLES['card']):
+            master = self.masters.card(row.get('cardId')) if getattr(self, 'masters', None) else None
+            no = (master or {}).get('charaNo')
+            if no is not None and int(no) == int(chara_id):
+                out.append(row.get('id'))
+        return out
+
     def remove(self, chara_id, protected=()):
         """删除角色及其直接附属。
 
@@ -134,12 +144,20 @@ class CharaBoard:
         if n:
             removed.append(self.TABLES["doppel"])
 
-        # 卡片归本板块管（一张角色卡属于这个角色）
+        # 卡片归本板块管。一个角色可能有多张卡：升星后低星的那几张
+        # 会留在 userCardList 里，但 userCharaList 只记当前星级的 userCardId。
+        # 删角色时要把这个角色的卡全清掉，否则会留下没有主人的孤儿卡。
         for card_id in card_ids:
-            if self.store.remove(self.TABLES["card"], "id", card_id):
-                if self.TABLES["card"] not in removed:
-                    removed.append(self.TABLES["card"])
-
+            if self.store.remove(self.TABLES['card'], 'id', card_id):
+                if self.TABLES['card'] not in removed:
+                    removed.append(self.TABLES['card'])
+        for card_id in self._cards_of_chara(chara_id):
+            if card_id in card_ids:
+                continue
+            if self.store.remove(self.TABLES['card'], 'id', card_id):
+                card_ids.append(card_id)
+            if self.TABLES['card'] not in removed:
+                removed.append(self.TABLES['card'])
         # 角色行最后删
         if self.store.remove(self.TABLES["chara"], "charaId", chara_id):
             removed.append(self.TABLES["chara"])

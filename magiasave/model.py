@@ -69,6 +69,8 @@ _ALLOWED_PATTERNS = [
     r"^state\.userCardList$",
     r"^state\.userCardList\[\d+\]$",
     r"^state\.userCharaList$",
+    # 升星 / 降星要改写 userCharaList.userCardId（指向当前那张卡）
+    r"^state[.]userCharaList\[\d+\][.]userCardId$",
     r"^state\.userCharaEnhancementCellList$",
     r"^state\.userCharaList\[\d+\]\.(lbItemNum|bondsTotalPt|live2dId|emotionSkillList|emotionSkillIds)$",
     r"^state\.userCharaList\[\d+\]\.(addendHp|addendAttack|addendDefense|addendAccelBonus|addendBlastBonus|addendChargeBonus)$",
@@ -76,7 +78,7 @@ _ALLOWED_PATTERNS = [
     r"^state\.userCharaAtbEnhancementCellList$",
     r"^state\.userLive2dList(\[\d+\])?$",
     r"^state\.userFormationSheetList$",
-    r"^state\.userDeckList(\[\d+\])?(\.(userCardId\d|userPieceId\d+|questPositionId\d|formationSheetId|questPositionHelper))?$",
+    r"^state\.userDeckList(\[\d+\])?(\.(userCardId\d|questEpisodeUserCardId|userPieceId\d+|questPositionId\d|formationSheetId|questPositionHelper))?$",
     r"^state\.userDoppelList(\[\d+\])?$",
     r"^state\.userTotalForces(\.totalForces)?$",
     r"^state\.userArenaBattle\.(freeRankArenaPoint|rankingArenaPoint|currentRankingTotalBattleCount|currentRankMatchTotalBattleCount|currentFreeRankClassType|createdAt)$",
@@ -3727,15 +3729,52 @@ class Editor:
         extra.add("state.userCardList")
         extra.add("state.userCharaList")
 
-    def _op_card_swap(self, profile, op, _force, extra):
-        """把某个角色当前的卡换成同角色的另一张卡（允许升星，也允许按需求降星）。
+    def _rank_pool(self, chara_id):
+        """该角色的星级卡池：[{cardId, rank, order}]，按星级从低到高。
 
-        数值按新卡定义与游戏成长公式重算；等级/经验按新卡上限截断。
+        卡池由主数据决定：每个角色有若干张不同星级的卡，最低星级不一定是 1 星
+        （例如 1004 的卡池是 RANK_2..5）。
+        """
+        pool = []
+        for key, row in self.masters.cards.items():
+            if str((row or {}).get("charaNo")) != str(chara_id):
+                continue
+            rank = str(row.get("rank") or "")
+            order = Editor._rank_order(rank)
+            if order is None:
+                continue
+            pool.append({"cardId": row.get("cardId") or int(key),
+                         "rank": rank, "order": order})
+        pool.sort(key=lambda item: item["order"])
+        return pool
+
+    def _rank_order(rank):
+        """RANK_n -> n。解析不了返回 None。"""
+        if not rank or not str(rank).startswith("RANK_"):
+            return None
+        try:
+            return int(str(rank)[5:])
+        except ValueError:
+            return None
+
+    def _op_card_swap(self, profile, op, _force, extra):
+        """升星：照游戏内 session.js 的演化流程（evolution）实现。
+
+        游戏的升星不是改当前卡的 cardId，而是：
+          1. 复制一份当前卡作为新卡，换上新星级的 cardId
+          2. 新卡等级重置为 1、经验清零、customized1..6 全部 false、数值取新卡白板
+          3. 旧卡 enabled = false（保留，不删）
+          4. 新卡 push 进 userCardList，userCharaList.userCardId 指向它
+          5. gameUser.leaderId 与队伍引用如果指向旧卡，一起改到新卡
+
+        所以「升过的每个星级各留一张卡，只有当前那张 enabled」。
+        降星在游戏里不存在，编辑器允许，走的是把指针切回低星那张并让高阶卡失效。
         """
         card_id = op.get("cardId")
         master = self.masters.card(card_id)
         if not master:
-            raise ValidationError("卡片 %s 没有基础数值" % (card_id,), code="missing_growth_master")
+            raise ValidationError("卡片 %s 没有基础数值" % (card_id,),
+                                  code="missing_growth_master")
         chara_row = None
         for row in profile["state"].get("userCharaList") or []:
             if op.get("userCardId") and row.get("userCardId") == op.get("userCardId"):
@@ -3746,35 +3785,115 @@ class Editor:
                 break
         if chara_row is None:
             raise ValidationError("找不到角色", code="path_missing")
-        if str(master.get("charaNo")) != str(chara_row.get("charaId")):
-            raise ValidationError("卡片 %s 不属于角色 %s" % (card_id, chara_row.get("charaId")),
+        chara_id = chara_row.get("charaId")
+        if str(master.get("charaNo")) != str(chara_id):
+            raise ValidationError("卡片 %s 不属于角色 %s" % (card_id, chara_id),
                                   code="card_owner_mismatch")
-        card = None
-        for row in profile["state"].get("userCardList") or []:
+
+        target_order = Editor._rank_order(str(master.get("rank")))
+        if target_order is None:
+            raise ValidationError("卡片 %s 的星级无法识别" % card_id,
+                                  code="missing_growth_master")
+        pool = self._rank_pool(chara_id)
+        pool_orders = {item["order"] for item in pool}
+        if target_order not in pool_orders:
+            raise ValidationError("角色 %s 的卡池里没有 %s 这一档" % (chara_id, master.get("rank")),
+                                  code="invalid_value")
+
+        board = self.board("card", profile)
+        state = profile["state"]
+        cards = board.cards()
+        current = None
+        for row in cards:
             if row.get("id") == chara_row.get("userCardId"):
-                card = row
+                current = row
                 break
-        if card is None:
-            raise ValidationError("该角色没有卡片行", code="path_missing")
-        cap = growth.card_max_level(master["rank"])
-        try:
-            raw_level = int(card.get("level") or 1)
-        except (TypeError, ValueError):
-            raw_level = 1
-        level = max(1, min(raw_level, cap))   # 降星级时按新上限截断，不报错
-        stats = growth.card_stats(master, level)
-        card["cardId"] = master.get("cardId")
-        card["displayCardId"] = master.get("cardId")
-        card["level"] = level
-        card["experience"] = 0
-        card["attack"] = stats["attack"]
-        card["defense"] = stats["defense"]
-        card["hp"] = stats["hp"]
-        card["magiaLevel"] = min(_int(card.get("magiaLevel") or 1, "magiaLevel", 1, 5), 5)
-        card["revision"] = min(_int(card.get("revision") or 0, "revision", 0, 3), 3)
-        for key in ("cardId", "displayCardId", "level", "experience", "attack", "defense", "hp",
-                    "magiaLevel", "revision"):
-            extra.add("state.userCardList[%d].%s" % (profile["state"]["userCardList"].index(card), key))
+        if current is None:
+            raise ValidationError("该角色没有当前卡片行", code="path_missing")
+
+        current_order = Editor._rank_order(
+            str((self.masters.card(current.get("cardId")) or {}).get("rank")))
+        if current_order is None:
+            raise ValidationError("当前卡的星级无法识别", code="missing_growth_master")
+
+        # 目标星级已经有一张卡：直接把指针切过去（降星或回到升过的星级）
+        if target_order <= current_order:
+            target = None
+            for row in cards:
+                if str(row.get("cardId")) != str(master.get("cardId")):
+                    continue
+                if row is current:
+                    target = row
+                    break
+                if target is None or row.get("enabled") is True:
+                    target = row
+            if target is None:
+                raise ValidationError("卡池里有这一档但存档没有对应卡行", code="path_missing")
+            if target is not current:
+                current["enabled"] = False
+                target["enabled"] = True
+            chara_row["userCardId"] = target.get("id")
+            self._repoint_card_references(profile, current.get("id"), target.get("id"), extra)
+            extra.add("state.userCardList")
+            extra.add("state.userCharaList[charaId=%s].userCardId" % chara_id)
+            return
+
+        # 升星：照游戏流程，为中间的每一档各建一张卡（逐级演化）
+        order_now = current_order
+        owner = (state.get("gameUser") or {}).get("userId")
+        stamp = self.stamp()
+        chain = [item for item in pool
+                 if order_now < item["order"] <= target_order]
+        prev = current
+        for item in chain:
+            new_master = self.masters.card(item["cardId"])
+            stats = growth.card_stats(new_master, 1)
+            row = {
+                "id": str(uuid.uuid4()),
+                "cardId": item["cardId"],
+                "displayCardId": item["cardId"],
+                "level": 1,
+                "experience": 0,
+                "magiaLevel": 1,
+                "revision": 0,
+                "enabled": True,
+                "hp": stats["hp"],
+                "attack": stats["attack"],
+                "defense": stats["defense"],
+            }
+            for index in range(1, 7):
+                row["customized%d" % index] = False
+            if owner:
+                row["userId"] = owner
+            if stamp:
+                row["createdAt"] = stamp
+            board.add(row)
+            prev["enabled"] = False
+            prev = row
+        chara_row["userCardId"] = prev.get("id")
+        self._repoint_card_references(profile, current.get("id"), prev.get("id"), extra)
+        extra.add("state.userCardList")
+        extra.add("state.userCharaList[charaId=%s].userCardId" % chara_id)
+
+    def _repoint_card_references(self, profile, old_id, new_id, extra):
+        """把指向旧卡的地方改到新卡：leaderId 与队伍里的 userCardIdN。"""
+        if not old_id or not new_id:
+            return
+        state = profile.get("state") or {}
+        game = state.get("gameUser") or {}
+        if game.get("leaderId") == old_id:
+            game["leaderId"] = new_id
+            extra.add("state.gameUser.leaderId")
+        touched = False
+        for deck in state.get("userDeckList") or []:
+            for key, value in list(deck.items()):
+                if value != old_id:
+                    continue
+                if key.startswith("userCardId") or key == "questEpisodeUserCardId":
+                    deck[key] = new_id
+                    touched = True
+        if touched:
+            extra.add("state.userDeckList")
 
     def _op_card_set(self, profile, op, _force, extra):
         card = self._find_card(profile, op)
