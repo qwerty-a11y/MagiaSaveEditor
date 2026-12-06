@@ -2273,7 +2273,13 @@ function renderCharaDetail() {
     if (delBtn) {
       delBtn.addEventListener('click', function () {
         var uid = delBtn.getAttribute('data-chara-delete');
-        edit([{ op: 'chara.delete', userCardId: uid }]);
+        // 删完要退出详情页：这个角色已经没了，再按 userCardId 查会报找不到
+        edit([{ op: 'chara.delete', userCardId: uid }], function () {
+          S.charaSel = null;
+          S.charaPanel = null;
+          S.spiritSel = null;
+          render();
+        });
       });
     }
     bindOfflineStats('spirit', { userCardId: d.userCardId,
@@ -2308,7 +2314,11 @@ function renderCharaDetail() {
     $('main').querySelectorAll('[data-swap-card]').forEach(function (button) {
       button.addEventListener('click', function () {
         edit([{ op: 'card.swap', userCardId: d.userCardId,
-          cardId: Number(button.getAttribute('data-swap-card')) }]);
+          cardId: Number(button.getAttribute('data-swap-card')) }], function () {
+          // 换卡后 userCardId 指针变成新卡实例，详情页用旧 id 查会报找不到
+          S.charaSel = null;
+          render();
+        });
       });
     });
     bindSpiritSide(d);
