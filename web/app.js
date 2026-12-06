@@ -293,7 +293,14 @@
       toast('已应用 ' + result.changed.length + ' 处改动'
         + (extras.length ? '（含 ' + extras.join('、') + '）' : '') + '（未落盘）', 'ok');
       return refreshStatus().then(function () {
-        if (typeof onDone === 'function') { return onDone(result).then ? onDone(result).then(function () { return true; }) : (onDone(result), true); }
+        if (typeof onDone === 'function') {
+          // 回调可能返回 Promise（局部刷新在等接口），也可能只是同步改状态
+          var done = onDone(result);
+          if (done && typeof done.then === 'function') {
+            return done.then(function () { return true; });
+          }
+          return true;
+        }
         render();
         return true;
       });
@@ -3916,48 +3923,133 @@ function renderCharaDetail() {
   // 布局照搬游戏分支地图（LostRecordMap.js）：
   //   x = (pointX-1)*66 + 20, y = (pointY-1)*48 + 20
   // 节点落在 66x48 的格子里（比格小一圈，避免相邻重叠），连线走节点中心
+  // ---------------------------------------------------------------- 剧情树（统一实现）
+  //
+  // 主线的章节地图与分支活动的剧情树共用这一套：
+  //   节点按格坐标摆（cellW x cellH，节点比格子小一圈，留出间隙）
+  //   连线走折线：从源节点底边中点竖出 -> 横到目标列 -> 竖进目标顶边
+  //   同一行时从右侧出去、进目标左侧，避免横穿节点
+  //
+  // 以前的版本主线用直线、格子 66x48 太挤，活动用大卡片又太空，
+  // 现在两处都按同一组参数出图。
+
+  var TREE = {
+    cellW: 96, cellH: 76,
+    nodeW: 88, nodeH: 60,
+    padX: 22, padY: 20,
+    stub: 14,
+  };
+  var TREE_OFF_X = (TREE.cellW - TREE.nodeW) / 2;
+  var TREE_OFF_Y = (TREE.cellH - TREE.nodeH) / 2;
+
+  function treeLeft(x) { return (x - 1) * TREE.cellW + TREE.padX + TREE_OFF_X; }
+  function treeTop(y) { return (y - 1) * TREE.cellH + TREE.padY + TREE_OFF_Y; }
+  function treeMidX(x) { return treeLeft(x) + TREE.nodeW / 2; }
+  function treeBottom(y) { return treeTop(y) + TREE.nodeH; }
+
+  // 两节点之间的折线路径
+  function treeEdgePath(fromX, fromY, toX, toY) {
+    var fx = treeLeft(fromX), fy = treeTop(fromY);
+    var tx = treeLeft(toX), ty = treeTop(toY);
+    if (fy === ty) {
+      // 同一行：右侧出、左侧进
+      var midY = fy + TREE.nodeH / 2;
+      if (tx > fx) {
+        return 'M' + (fx + TREE.nodeW) + ' ' + midY + 'L' + tx + ' ' + midY;
+      }
+      return 'M' + fx + ' ' + midY + 'L' + (tx + TREE.nodeW) + ' ' + midY;
+    }
+    var down = ty > fy;
+    var startY = down ? fy + TREE.nodeH : fy;
+    var stubY = down ? startY + TREE.stub : startY - TREE.stub;
+    var cx = fx + TREE.nodeW / 2;
+    var tcx = tx + TREE.nodeW / 2;
+    var endY = down ? ty : ty + TREE.nodeH;
+    return 'M' + cx + ' ' + startY
+      + 'L' + cx + ' ' + stubY
+      + 'L' + tcx + ' ' + stubY
+      + 'L' + tcx + ' ' + endY;
+  }
+
+  // 通用出图：nodes 需要 {key, x, y, label, sub, state, title, connects(可选)}
+  //   state: 'clear' | 'open' | 'locked'
+  //   connects: 目标 key 数组（可选，主线从 map.edges 传）
+  function treeCanvasHtml(nodes, options) {
+    options = options || {};
+    if (!nodes || !nodes.length) { return '<p class="small">没有可显示的节点。</p>'; }
+    var byKey = {};
+    nodes.forEach(function (n) { byKey[String(n.key)] = n; });
+
+    var maxX = 0, maxY = 0;
+    nodes.forEach(function (n) {
+      maxX = Math.max(maxX, treeLeft(n.x) + TREE.nodeW);
+      maxY = Math.max(maxY, treeTop(n.y) + TREE.nodeH);
+    });
+    maxX += TREE.padX;
+    maxY += TREE.padY;
+
+    var edges = '';
+    nodes.forEach(function (n) {
+      (n.connects || []).forEach(function (key) {
+        var to = byKey[String(key)];
+        if (!to) { return; }
+        edges += '<path d="' + treeEdgePath(n.x, n.y, to.x, to.y) + '"'
+          + (n.state === 'clear' && to.state === 'clear' ? ' class="on"' : '')
+          + ' fill="none"/>';
+      });
+    });
+
+    var html = '<div class="treeCanvasWrap"' + (options.host ? ' data-bt-host' : '') + '>'
+      + '<div class="treeCanvasScroll"><div class="treeCanvas" style="width:' + maxX
+      + 'px;height:' + maxY + 'px">'
+      + '<svg class="treeCanvasEdges" width="' + maxX + '" height="' + maxY + '">' + edges + '</svg>';
+
+    nodes.forEach(function (n) {
+      var cls = 'treeNode tree-' + n.state;
+      if (n.flags) { cls += ' ' + n.flags; }
+      html += '<button type="button" class="' + cls + '"'
+        + (n.attr || '') + ' title="' + esc(n.title || n.label || '') + '"'
+        + ' style="left:' + treeLeft(n.x) + 'px;top:' + treeTop(n.y) + 'px">'
+        + '<span class="treeNodeLabel">' + esc(n.label || '') + '</span>'
+        + (n.sub ? '<span class="treeNodeSub">' + esc(n.sub) + '</span>' : '')
+        + '</button>';
+    });
+    html += '</div></div></div>';
+    return html;
+  }
+
   var MAP_CELL_W = 66, MAP_CELL_H = 48, MAP_PAD = 20, MAP_NODE_W = 60, MAP_NODE_H = 44;
   var MAP_NODE_OFF_X = (MAP_CELL_W - MAP_NODE_W) / 2;
   var MAP_NODE_OFF_Y = (MAP_CELL_H - MAP_NODE_H) / 2;
 
   function chapterTreeHtml(map) {
-    var nodes = (map.nodes || []).filter(function (node) { return !node.unplaced; });
-    if (!nodes.length) { return '<p class="small">这一章没有地图坐标。</p>'; }
+    var raw = (map.nodes || []).filter(function (node) { return !node.unplaced; });
+    if (!raw.length) { return '<p class="small">这一章没有地图坐标。</p>'; }
     if ((map.bounds || {}).pixel) {
       return '<p class="small">这一章的坐标是像素级的（单人 raid 结构），游戏里不是树状地图，请用下面的小节列表。</p>';
     }
-    var byId = {};
-    nodes.forEach(function (node) { byId[String(node.sectionId)] = node; });
-    function px(node) { return (node.x - 1) * MAP_CELL_W + MAP_PAD + MAP_NODE_OFF_X; }
-    function py(node) { return (node.y - 1) * MAP_CELL_H + MAP_PAD + MAP_NODE_OFF_Y; }
-    var maxX = 0, maxY = 0;
-    nodes.forEach(function (node) {
-      maxX = Math.max(maxX, px(node) + MAP_NODE_W);
-      maxY = Math.max(maxY, py(node) + MAP_NODE_H);
+    // 主线：连边来自 map.edges（[from, to] 对）
+    var connects = {};
+    (map.edges || []).forEach(function (edge) {
+      var from = String(edge[0]), to = String(edge[1]);
+      (connects[from] = connects[from] || []).push(to);
     });
-    var edges = '';
-    nodes.forEach(function (node) {
-      (node.connect || []).forEach(function (targetId) {
-        var target = byId[String(targetId)];
-        if (!target) { return; }
-        edges += '<line x1="' + (px(node) + MAP_NODE_W / 2) + '" y1="' + (py(node) + MAP_NODE_H / 2)
-          + '" x2="' + (px(target) + MAP_NODE_W / 2) + '" y2="' + (py(target) + MAP_NODE_H / 2) + '"'
-          + (node.cleared ? ' class="on"' : '') + '/>';
-      });
+    var nodes = raw.map(function (node) {
+      var sid = String(node.sectionId);
+      var done = node.questCleared || 0, total = node.questCount || 0;
+      return {
+        key: sid,
+        x: node.x,
+        y: node.y,
+        label: node.title || ('#' + sid),
+        sub: total ? (done + '/' + total) : '',
+        state: node.cleared ? 'clear' : (node.canPlay ? 'open' : 'locked'),
+        title: sid + ' · ' + done + '/' + total,
+        connects: connects[sid] || [],
+        attr: ' data-tree-node="' + esc(sid) + '"',
+      };
     });
-    var html = '<div class="lr-map-scroll"><div class="lr-map-canvas" style="width:' + maxX + 'px;height:' + maxY + 'px">'
-      + '<svg class="lr-map-edges" width="' + maxX + '" height="' + maxY + '">' + edges + '</svg>';
-    nodes.forEach(function (node) {
-      var cls = 'lr-map-node' + (node.cleared ? ' lr-clear' : (node.canPlay ? ' lr-new' : ' lr-locked'))
-        + (node.required ? ' lr-required' : '');
-      var status = node.cleared ? 'CLEAR' : (node.canPlay ? 'NEW' : '未解锁');
-      html += '<button type="button" class="' + cls + '" data-tree-node="' + esc(node.sectionId)
-        + '" style="left:' + px(node) + 'px;top:' + py(node) + 'px" title="'
-        + esc(node.sectionId + ' · ' + (node.questCleared + '/' + node.questCount)) + '">'
-        + '<span class="lr-node-label">' + esc(node.title || '') + '</span>'
-        + '<span class="lr-node-status">' + esc(status) + '</span></button>';
-    });
-    return html + '</div></div>';
+    return treeCanvasHtml(nodes, {});
   }
 
   function renderChapterMap() {
@@ -4382,7 +4474,6 @@ function renderSectionDetail() {
   function branchTreeHtml(branch, partNo) {
     if (!branch || !branch.points) { return ''; }
     var all = Object.keys(branch.points).map(function (k) { return branch.points[k]; });
-    // 按分部过滤：不同分部在同一坐标各有节点，同时画会重叠
     var nodes = (partNo == null) ? all
       : all.filter(function (n) { return n.partNo === partNo; });
     if (!nodes.length) { nodes = all; }
@@ -4391,62 +4482,43 @@ function renderSectionDetail() {
     var byPoint = {};
     nodes.forEach(function (n) { if (n.pointId != null) { byPoint[n.pointId] = n; } });
 
-    var maxX = 0, maxY = 0;
-    nodes.forEach(function (n) {
-      maxX = Math.max(maxX, btLeft(n) + BT_NODE_W);
-      maxY = Math.max(maxY, btTop(n) + BT_NODE_H);
-    });
-    maxX += BT_PAD;
-    maxY += BT_PAD;
-
-    var edges = '';
-    nodes.forEach(function (n) {
-      (n.connects || []).forEach(function (targetId) {
-        var to = byPoint[targetId];
-        if (!to) { return; }
-        edges += '<path d="' + branchEdgePath(n, to) + '"'
-          + (n.cleared && to.cleared ? ' class="on"' : '')
-          + ' fill="none" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>';
-      });
-    });
-
-    var html = '<div class="bt-wrap" data-bt-host>'
-      + '<div class="lr-map-scroll"><div class="lr-map-canvas bt-canvas" style="width:'
-      + maxX + 'px;height:' + maxY + 'px">'
-      + '<svg class="lr-map-edges" width="' + maxX + '" height="' + maxY + '">' + edges + '</svg>';
-
-    nodes.forEach(function (n) {
-      var cls = 'bt-node' + (n.cleared ? ' bt-clear' : (n.open ? ' bt-new' : ' bt-locked'));
+    var items = nodes.map(function (n) {
       var kinds = {};
       (n.requirements || []).forEach(function (r) { kinds[r.kind] = true; });
-      if (kinds.alternative) { cls += ' bt-need-choice'; }
-      if (kinds.item) { cls += ' bt-need-item'; }
-      if (n.branch) { cls += ' bt-branch'; }
-      if (n.hidden) { cls += ' bt-hidden'; }
-      var status = n.cleared ? '已通关' : (n.open ? '可打' : '未解锁');
-      var head = n.storyTitle || n.sectionTitle || '';
-      if (!head) { head = '#' + n.questBattleId; }
-      html += '<button type="button" class="' + cls + '" data-bt-node="' + esc(n.questBattleId)
-        + '" style="left:' + btLeft(n) + 'px;top:' + btTop(n) + 'px" title="'
-        + esc(branchNodeTitle(n)) + '">'
-        + '<span class="bt-node-head">' + esc(head) + '</span>'
-        + '<span class="bt-node-body">' + esc(n.title || '') + '</span>'
-        + '<span class="bt-node-status">' + esc(status) + '</span>'
-        + '</button>';
+      var flags = [];
+      if (kinds.alternative) { flags.push('tree-need-choice'); }
+      if (kinds.item) { flags.push('tree-need-item'); }
+      if (n.branch) { flags.push('tree-branch'); }
+      if (n.hidden) { flags.push('tree-hidden'); }
+      var connects = [];
+      (n.connects || []).forEach(function (pid) {
+        var to = byPoint[pid];
+        if (to) { connects.push(String(to.questBattleId)); }
+      });
+      return {
+        key: String(n.questBattleId),
+        x: n.x, y: n.y,
+        label: n.storyTitle || n.sectionTitle || ('#' + n.questBattleId),
+        sub: n.title || '',
+        state: n.cleared ? 'clear' : (n.open ? 'open' : 'locked'),
+        title: branchNodeTitle(n),
+        connects: connects,
+        flags: flags.join(' '),
+        attr: ' data-bt-node="' + esc(n.questBattleId) + '"',
+      };
     });
-    html += '</div></div>';
-    // 图例：跟节点实际外观一一对应，不要画了不存在的形状
+
+    var html = treeCanvasHtml(items, { host: true });
     html += '<div class="branchLegend small">'
-      + '<span><i class="btSwatch bt-sw-clear"></i>已通关（紫框实底）</span>'
-      + '<span><i class="btSwatch bt-sw-new"></i>可打（绿框虚线）</span>'
-      + '<span><i class="btSwatch bt-sw-locked"></i>未解锁（灰暗）</span>'
-      + '<span><i class="btSwatch bt-sw-branch"></i>分支选择点（粗框）</span>'
-      + '<span><i class="btSwatch bt-sw-hidden"></i>隐藏节点（点线框）</span>'
+      + '<span><i class="btSwatch bt-sw-clear"></i>已通关</span>'
+      + '<span><i class="btSwatch bt-sw-new"></i>可打</span>'
+      + '<span><i class="btSwatch bt-sw-locked"></i>未解锁</span>'
+      + '<span><i class="btSwatch bt-sw-branch"></i>分支选择点</span>'
+      + '<span><i class="btSwatch bt-sw-hidden"></i>隐藏节点</span>'
       + '<span><b class="btTag btTagChoice">选</b>需选分支</span>'
       + '<span><b class="btTag btTagItem">道</b>需道具</span>'
-      + '<span><i class="btEdgeSample"></i>前置连线（已通行为紫色）</span>'
-      + '</div>'
-      + '</div>';   // 关 bt-wrap（它包着树和图例，不闭合会把侧栏吃进去）
+      + '<span><i class="btEdgeSample"></i>前置连线</span>'
+      + '</div>';
     return html;
   }
 

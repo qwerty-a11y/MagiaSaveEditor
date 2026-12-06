@@ -1073,3 +1073,49 @@ svg.lr-map-edges path.on { stroke: #8f6bd6; }
   color: var(--muted); font-size: 12px;
 }
 .btSplitSide:empty { display: block; }
+
+
+/* ---- 剧情树（主线与活动共用） ---- */
+.treeCanvasWrap { position: relative; width: 100%; min-width: 0; }
+.treeCanvasScroll {
+  overflow: auto; max-height: 620px; margin: 10px 0;
+  border: 1px solid var(--line); border-radius: 12px;
+  background: radial-gradient(circle at 30% 25%, #171325 0%, #0d0b13 78%);
+}
+.treeCanvas { position: relative; }
+svg.treeCanvasEdges { position: absolute; left: 0; top: 0; pointer-events: none; }
+svg.treeCanvasEdges path { stroke: #3a3350; stroke-width: 3; fill: none;
+  stroke-linecap: round; stroke-linejoin: round; }
+svg.treeCanvasEdges path.on { stroke: #8f6bd6; }
+button.treeNode {
+  position: absolute; box-sizing: border-box;
+  width: 88px; height: 60px; padding: 4px 6px; border-radius: 9px;
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 2px; cursor: pointer; text-align: center; overflow: hidden;
+  border: 2px solid #4b4166; background: #1d1830; color: var(--text);
+}
+button.treeNode .treeNodeLabel {
+  font-size: 11px; line-height: 1.2; font-weight: 600;
+  max-height: 27px; overflow: hidden;
+}
+button.treeNode .treeNodeSub { font-size: 10px; line-height: 1.1; color: var(--muted); }
+button.treeNode.tree-clear { border-color: #b46cff; background: #2a1f45; }
+button.treeNode.tree-clear .treeNodeSub { color: #d9c2ff; }
+button.treeNode.tree-open { border-color: #63d6a0; border-style: dashed; }
+button.treeNode.tree-open .treeNodeSub { color: #9fe6c4; }
+button.treeNode.tree-locked { opacity: .55; }
+button.treeNode:hover { border-color: #ffd479; }
+button.treeNode.tree-branch { border-width: 3px; }
+button.treeNode.tree-hidden { border-style: dotted; }
+button.treeNode.tree-need-choice::before,
+button.treeNode.tree-need-item::before {
+  position: absolute; font-size: 9px; line-height: 1; padding: 1px 3px;
+  border-radius: 4px; font-weight: 700; color: #1a1410;
+}
+button.treeNode.tree-need-choice::before { content: '选'; right: 3px; top: 2px; background: #6fc3ff; }
+button.treeNode.tree-need-item::before { content: '道'; right: 3px; top: 2px; background: #ffb44d; }
+button.treeNode.tree-need-choice.tree-need-item::after {
+  content: '道'; position: absolute; right: 3px; top: 15px;
+  font-size: 9px; line-height: 1; padding: 1px 3px; border-radius: 4px;
+  font-weight: 700; color: #1a1410; background: #ffb44d;
+}
