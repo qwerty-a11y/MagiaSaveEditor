@@ -486,6 +486,19 @@
 
   // Only typed decimal integers may change a quantity. An empty number field
   // can also mean the browser is still holding an incomplete token (e.g. "1e").
+  // 写入框留空时不要写库：空和 0 是两件事。
+  // 返回 null 表示"用户没填"，调用方直接放弃本次操作。
+  function readRequiredInteger(input, minimum, maximum) {
+    var field = typeof input === 'string' ? null : input;
+    var raw = field ? field.value : input;
+    if (!String(raw).trim()) {
+      fail(new Error('先在输入框里填一个新值'));
+      if (field) { field.focus(); }
+      return null;
+    }
+    return readInteger(input, minimum, maximum);
+  }
+
   function readInteger(input, minimum, maximum) {
     var field = typeof input === 'string' ? null : input;
     var raw = (field ? field.value : input).trim();
@@ -720,10 +733,12 @@
           : null;
         var html2 = '<div class="fieldRow" data-spec=\'' + esc(JSON.stringify(spec)) + '\'>'
           + '<label>' + esc(row.statusId) + ' · ' + esc(row.label) + '</label>'
-          + '<input data-field type="number" min="0" value="' + esc(row.point) + '">';
+          // 当前值只读显示，写入框留空：合成一个框时输入缓存会把服务端新值顶掉。
+          + '<span class="num" data-real>' + fmt(row.point) + '</span>'
+          + '<input data-field type="number" min="0" placeholder="新值" value="">';
         if (maxRow) {
-          html2 += '<span class="small">上限</span><input data-max-field type="number" min="0" value="'
-            + esc(maxRow.point) + '">';
+          html2 += '<span class="small">上限 ' + fmt(maxRow.point) + '</span>'
+            + '<input data-max-field type="number" min="0" placeholder="新上限" value="">';
         }
         html2 += '<button class="mini" data-apply>应用</button></div>';
         html += html2;
@@ -741,13 +756,13 @@
           edit([textOp]);
           return;
         }
-        var value = readInteger(input);
+        var value = readRequiredInteger(input);
         if (value === null) { return; }
         var op = JSON.parse(JSON.stringify(spec));
         op[spec.valueKey] = value;
         var maxInput = row.querySelector('[data-max-field]');
         if (maxInput && (maxInput.value !== '' || maxInput.validity.badInput)) {
-          op.maxPoint = readInteger(maxInput);
+          op.maxPoint = readRequiredInteger(maxInput);
           if (op.maxPoint === null) { return; }
         }
         edit([op]);
@@ -1492,7 +1507,7 @@
         button.addEventListener('click', function () {
           var field = button.getAttribute('data-res-arena-save');
           var input = $('main').querySelector('[data-res-arena-field="' + field + '"]');
-          var value = readInteger(input, 0);
+          var value = readRequiredInteger(input, 0);
           if (value === null) { return; }
           var op = { op: 'arena.set' };
           op[field] = value;
@@ -1517,7 +1532,7 @@
       button.addEventListener('click', function () {
         var tile = button.closest('.tile');
         var input = tile.querySelector('[data-qty]');
-        var value = readInteger(input);
+        var value = readRequiredInteger(input);
         if (value === null) { return; }
         edit([{ op: 'item.set', itemId: rows[index].itemId, quantity: value }]);
       });
@@ -1554,7 +1569,8 @@
       + '<span class="tag src">' + (itemIsPermanent(row) ? '常驻'
         : (row.timeline && row.timeline.start ? '限时活动' : '活动道具')) + '</span>'
       + '</div>'
-      + '<div class="row"><input data-qty type="number" min="0" value="' + esc(row.quantity) + '">'
+      // 真实值由下面的 statLine 显示，这里只放写入框
+      + '<div class="row"><input data-qty type="number" min="0" placeholder="新值" value="">'
       + '<button class="mini" data-save>应用</button></div>'
       + statLine([['持有', row.quantity], ['累计', row.total]])
       + '</div>';
@@ -1763,7 +1779,7 @@
         host.querySelectorAll('[data-add]').forEach(function (button, index) {
           button.addEventListener('click', function (event) {
             var input = button.closest('.tile').querySelector('[data-qty]');
-            var value = readInteger(input);
+            var value = readRequiredInteger(input);
             if (value === null) { event.preventDefault(); return; }
             edit([{ op: 'item.add', itemId: rows[index].itemId, quantity: value }]);
           });
@@ -1864,7 +1880,9 @@
         + '<option value="0"' + (value ? '' : ' selected') + '>否</option></select>';
     } else {
       var shown = (value === null || value === undefined) ? '' : value;
-      html += '<input data-field type="text" value="' + esc(shown) + '">';
+      // 当前值只读，写入框留空
+      html += '<span class="small" data-real>' + (shown === '' ? '（空）' : esc(shown)) + '</span>'
+        + '<input data-field type="text" placeholder="新值" value="">';
     }
     html += '<button class="mini" data-apply>应用</button></div>';
     return html;
@@ -2453,7 +2471,9 @@ function renderCharaDetail() {
       var computed = d.charaReadonly.computedStats || {};
       function statRow(label, key, computedValue, bonusValue) {
         return '<div class="kv"><span>' + label + '</span><span class="statEdit">'
-          + '<input data-card-stat="' + key + '" type="number" min="1" value="' + esc(card[key]) + '">'
+          // 当前值只读显示，写入框留空
+          + '<span class="num" data-real>' + fmt(card[key]) + '</span>'
+          + '<input data-card-stat="' + key + '" type="number" min="1" placeholder="新值" value="">'
           + '<button class="mini" data-stat-save="' + key + '">应用</button>'
           + (bonusValue
             ? '<i class="plus" title="属性强化加成">(+' + fmt(bonusValue) + ')</i>' : '')
@@ -2511,7 +2531,7 @@ function renderCharaDetail() {
       button.addEventListener('click', function () {
         var field = button.getAttribute('data-stat-save');
         var input = $('main').querySelector('[data-card-stat="' + field + '"]');
-        var value = readInteger(input, 1);
+        var value = readRequiredInteger(input, 1);
         if (value === null) { return; }
         edit([{ op: 'card.set', userCardId: card.id, field: field, value: value }]);
       });
@@ -2556,7 +2576,7 @@ function renderCharaDetail() {
         } else if (spec.field === 'live2dId') {
           value = raw;
         } else {
-          value = spec.field === 'level' ? readInteger(input, 1, card.maxLevel || null) : readInteger(input);
+          value = spec.field === 'level' ? readRequiredInteger(input, 1, card.maxLevel || null) : readRequiredInteger(input);
           if (value === null) { return; }
         }
         var op = { op: spec.op, field: spec.field, value: value };
@@ -2880,10 +2900,12 @@ function renderCharaDetail() {
   }
 
   function pieceFieldHtml(label, field, value, editable, max) {
+    // 当前值只读显示，写入框留空。
     return '<div class="fieldRow"><label>' + esc(label) + '</label>'
+      + '<span class="num" data-real>' + fmt(value) + '</span>'
       + '<input data-piece-field="' + esc(field) + '" type="number" min="' + (field === 'level' ? 1 : 0) + '"'
       + (max === undefined ? '' : ' max="' + esc(max) + '"')
-      + ' value="' + esc(value) + '"' + (editable ? '' : ' disabled') + '>'
+      + ' placeholder="新值" value=""' + (editable ? '' : ' disabled') + '>'
       + '<button class="mini" data-piece-apply="' + esc(field) + '"' + (editable ? '' : ' disabled') + '>应用</button></div>';
   }
 
@@ -2965,7 +2987,7 @@ function renderCharaDetail() {
         button.addEventListener('click', function () {
           var field = button.getAttribute('data-piece-apply');
           var input = $('main').querySelector('[data-piece-field="' + field + '"]');
-          var value = readInteger(input);
+          var value = readRequiredInteger(input);
           if (value === null) { return; }
           edit([{ op: 'piece.set', id: d.id, field: field, value: value }]);
         });
@@ -4590,7 +4612,9 @@ function renderSectionDetail() {
       + '<td><div>' + esc(q.label) + '</div>'
       + '<div class="small">' + esc(q.questBattleId) + (meta.length ? ' · ' + meta.join(' · ') : '') + '</div></td>'
       + '<td>' + (q.cleared ? '<span class="tag ok">已通关</span>' : '<span class="tag">未通关</span>') + '</td>'
-      + '<td><input type="number" min="0" max="999999" value="' + esc(q.clearCount) + '"'
+      // 当前次数只读，写入框留空
+      + '<td><span class="num" data-real>' + esc(q.clearCount) + '</span>'
+      + '<input type="number" min="0" max="999999" placeholder="新值" value=""'
       + ' data-ev-count="' + q.questBattleId + '" data-ev-count-key="' + esc(key) + '"></td>'
       + '<td><button class="mini' + (q.rewardDone ? ' on' : '') + '" data-ev-reward="' + q.questBattleId + '"'
       + ' data-ev-reward-key="' + esc(key) + '" data-ev-reward-to="' + (q.rewardDone ? '0' : '1') + '">'
@@ -4780,8 +4804,9 @@ function renderSectionDetail() {
         + '<span>' + esc(item.name || item.itemId) + '</span></div></td>'
         + '<td class="small">' + esc(item.family || '—') + '</td>'
         + '<td class="small">' + esc(item.desc || '—') + '</td>'
-        + '<td><input class="num" type="number" min="0" data-ai-item="'
-        + esc(item.itemId) + '" value="' + esc(item.have) + '">'
+        + '<td><span class="num" data-real>' + fmt(item.have) + '</span>'
+        + '<input class="num" type="number" min="0" placeholder="新值" value=""'
+        + ' data-ai-item="' + esc(item.itemId) + '">'
         + ' <button class="mini" type="button" data-ai-item-save="'
         + esc(item.itemId) + '">写入</button>'
         + ' <span class="small">' + esc(item.unit || '') + '</span></td></tr>';
@@ -5088,8 +5113,9 @@ function renderSectionDetail() {
         + '<td class="small">' + (item.use === 'part' ? '分部解锁' : '重打消耗') + '</td>'
         + '<td class="small">' + esc(item.desc || '—') + '</td>'
         + '<td class="num small">' + esc(item.quantity == null ? '—' : item.quantity) + '</td>'
-        + '<td><input class="num" type="number" min="0" data-bt-item="'
-        + esc(item.itemId) + '" value="' + esc(item.have) + '">'
+        + '<td><span class="num" data-real>' + fmt(item.have) + '</span>'
+        + '<input class="num" type="number" min="0" placeholder="新值" value=""'
+        + ' data-bt-item="' + esc(item.itemId) + '">'
         + ' <button class="mini" type="button" data-bt-item-save="'
         + esc(item.itemId) + '">写入</button>'
         + ' <span class="small">' + esc(item.unit || '') + '</span></td></tr>';
@@ -5423,7 +5449,8 @@ function renderSectionDetail() {
             + '<div class="small">' + esc(row.field) + '</div></td>'
             + '<td class="small">' + esc(row.scope) + '</td>'
             + '<td>' + (row.editable
-              ? '<input type="number" min="0" value="' + esc(row.value) + '"'
+              ? '<span class="num" data-real>' + esc(row.value) + '</span>'
+                + '<input type="number" min="0" placeholder="新值" value=""'
                 + ' data-event-arena-field="' + esc(row.field) + '">'
               : '<span class="tag">' + esc(row.value) + '</span>') + '</td>'
             + '<td>' + (row.editable
@@ -5634,7 +5661,7 @@ function renderSectionDetail() {
       });
       $('main').querySelectorAll('[data-ev-count]').forEach(function (input) {
         input.addEventListener('change', function () {
-          var value = readInteger(input, 0, 999999);
+          var value = readRequiredInteger(input, 0, 999999);
           if (value === null) { return; }
           edit([{ op: 'event.questSet', key: input.getAttribute('data-ev-count-key'),
                   questBattleId: Number(input.getAttribute('data-ev-count')),
@@ -5644,7 +5671,7 @@ function renderSectionDetail() {
       $('main').querySelectorAll('[data-event-arena-save]').forEach(function (button) {
         button.addEventListener('click', function () {
           var input = button.closest('tr').querySelector('[data-event-arena-field]');
-          var value = readInteger(input, 0, 999999);
+          var value = readRequiredInteger(input, 0, 999999);
           if (value === null) { return; }
           var op = { op: 'arena.set' };
           op[input.getAttribute('data-event-arena-field')] = value;
@@ -5662,7 +5689,7 @@ function renderSectionDetail() {
             doneInput.focus();
             return;
           }
-          var done = readInteger(doneInput, 0, 999999);
+          var done = readRequiredInteger(doneInput, 0, 999999);
           if (done === null) { return; }
           var op = { op: 'event.challengeSet', key: S.eventSel,
                      challengeId: Number(id), clearedCount: done };
@@ -5703,7 +5730,7 @@ function renderSectionDetail() {
             input.focus();
             return;
           }
-          var value = readInteger(input, 0, 2147483647);
+          var value = readRequiredInteger(input, 0, 2147483647);
           if (value === null) { return; }
           var op = { op: 'heart.set', eventId: d.heart.eventId };
           op[field] = value;
@@ -6002,7 +6029,7 @@ function renderSectionDetail() {
             input.focus();
             return;
           }
-          var value = readInteger(input);
+          var value = readRequiredInteger(input);
           if (value === null) { return; }
           var table = button.getAttribute('data-apply-ch');
           var id = Number(button.getAttribute('data-id'));
@@ -6085,7 +6112,7 @@ function renderSectionDetail() {
       $('main').querySelectorAll('[data-apply-gk]').forEach(function (button) {
         button.addEventListener('click', function () {
           var input = button.closest('tr').querySelector('[data-gk]');
-          var value = readInteger(input);
+          var value = readRequiredInteger(input);
           if (value === null) { return; }
           edit([{ op: 'gacha.set', field: 'totalCount', value: value,
             gachaKindId: Number(button.getAttribute('data-apply-gk')) }]);
@@ -6094,7 +6121,7 @@ function renderSectionDetail() {
       $('main').querySelectorAll('[data-apply-gg]').forEach(function (button) {
         button.addEventListener('click', function () {
           var input = button.closest('tr').querySelector('[data-gg]');
-          var value = readInteger(input);
+          var value = readRequiredInteger(input);
           if (value === null) { return; }
           edit([{ op: 'gacha.set', field: 'count', value: value,
             gachaGroupId: Number(button.getAttribute('data-apply-gg')) }]);
@@ -6135,12 +6162,14 @@ function renderSectionDetail() {
         if (tiles.has(row.giftId)) { return tiles.get(row.giftId); }
         var wrap = document.createElement('div');
         wrap.innerHTML = tileHtml(thumb(row.icon, row.name, 'icon'), row.name, '#' + row.giftId,
-          '<div class="row"><input data-gift type="number" min="0" value="' + esc(row.quantity)
-            + '"><button class="mini" data-save>应用</button></div>' + statLine([['累计', row.total]]),
+          // 持有量由 statLine 显示，这里只放写入框
+          '<div class="row"><input data-gift type="number" min="0" placeholder="新值" value="">'
+            + '<button class="mini" data-save>应用</button></div>'
+            + statLine([['持有', row.quantity], ['累计', row.total]]),
           row.owned ? '<span class="tag ok">已拥有</span>' : '<span class="tag">未拥有</span>');
         var tile = wrap.firstElementChild;
         tile.querySelector('[data-save]').addEventListener('click', function () {
-          var value = readInteger(tile.querySelector('[data-gift]'));
+          var value = readRequiredInteger(tile.querySelector('[data-gift]'));
           if (value !== null) { edit([{ op: 'gift.set', giftId: row.giftId, quantity: value }]); }
         });
         tiles.set(row.giftId, tile);
@@ -6220,7 +6249,7 @@ function renderSectionDetail() {
         host.querySelectorAll('[data-add]').forEach(function (button, index) {
           button.addEventListener('click', function (event) {
             var input = button.closest('.tile').querySelector('[data-qty]');
-            var value = readInteger(input);
+            var value = readRequiredInteger(input);
             if (value === null) { event.preventDefault(); return; }
             edit([{ op: 'gift.set', giftId: rows[index].giftId, quantity: value }]);
           });
