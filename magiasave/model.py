@@ -6310,14 +6310,32 @@ class Editor:
         if target is None:
             raise ValidationError("找不到挑战记录: %r" % (challenge_id,), code="path_missing")
         base = "state.%s[%s=%s]" % (table, key, challenge_id)
+        # 挑战「是否达成」的真正标志是 clearedAt / receivedAt，不是 clearedCount：
+        #   missions.js:47   !row.clearedAt -> 永远判未达成
+        #   mission-progress.js:25  (clearedAt||receivedAt) 在就按满次数算
+        # 所以两个时间戳必须能单独控制。写 true 用当前系统时间，写 false 删键。
+        timestamps = ("clearedAt", "receivedAt")
         if "clearedCount" in op:
             target["clearedCount"] = _int(op["clearedCount"], "clearedCount", 0, 2 ** 53 - 1)
             extra.add(base + ".clearedCount")
         if "count" in op:
             target["count"] = _int(op["count"], "count", 0, 2 ** 53 - 1)
             extra.add(base + ".count")
-        if "clearedCount" not in op and "count" not in op:
-            raise ValidationError("clearedCount / count 至少要给一个", code="invalid_value")
+        touched_stamp = False
+        for field in timestamps:
+            if field not in op:
+                continue
+            touched_stamp = True
+            if op[field]:
+                target[field] = self.stamp()
+                extra.add(base + "." + field)
+            elif field in target:
+                target.pop(field, None)
+                extra.add(base + "." + field)
+        if "clearedCount" not in op and "count" not in op and not touched_stamp:
+            raise ValidationError("clearedCount / count / clearedAt / receivedAt 至少要给一个",
+                                  code="invalid_value")
+        # 次数写正数时补一个达成时间，语义与游戏一致（达成才有时间戳）。
         if target.get("clearedCount") and "clearedAt" not in target:
             target["clearedAt"] = self.stamp()
             extra.add(base + ".clearedAt")
@@ -6469,13 +6487,21 @@ class Editor:
                 if not isinstance(target, int):
                     continue
                 value = target
+            base = "state.%s[%s=%s]" % (table, key, row.get(key))
             row["clearedCount"] = value
-            extra.add("state.%s[%s=%s].clearedCount" % (table, key, row.get(key)))
-            if count > 0 and "clearedAt" not in row:
-                row["clearedAt"] = self.stamp()
-                extra.add("state.%s[%s=%s].clearedAt" % (table, key, row.get(key)))
+            extra.add(base + ".clearedCount")
+            # 清零必须连完成标志一起清：这三个字段里真正决定「是否达成」的是
+            # clearedAt / receivedAt（missions.js:47），只把次数写 0 是无效的。
+            if value > 0:
+                if "clearedAt" not in row:
+                    row["clearedAt"] = self.stamp()
+                    extra.add(base + ".clearedAt")
+            else:
+                for field in ("clearedAt", "receivedAt"):
+                    if field in row:
+                        row.pop(field, None)
+                        extra.add(base + "." + field)
             touched += 1
-            extra.add("state.%s[%s=%s].clearedCount" % (table, key, row.get(key)))
         if not touched:
             raise ValidationError("没有挑战行", code="path_missing")
 

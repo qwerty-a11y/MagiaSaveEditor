@@ -5929,6 +5929,19 @@ function renderSectionDetail() {
 
   // ------------------------------------------------------------ 挑战
 
+  // 挑战的完成标志：clearedAt（达成）/ receivedAt（已领取）。
+  // 这两个时间戳才是游戏判定「是否达成」的依据（missions.js:47），
+  // clearedCount 只是计数器。写入统一用当前系统时间。
+  function stampCell(table, challengeId, field, value) {
+    return '<span class="tag ' + (value ? 'ok' : '') + '">'
+      + (value ? esc(String(value).slice(0, 16)) : '无') + '</span> '
+      + '<button class="mini" data-chal-stamp="' + esc(table) + '"'
+      + ' data-chal-stamp-id="' + esc(challengeId) + '"'
+      + ' data-chal-stamp-field="' + field + '"'
+      + ' data-chal-stamp-to="' + (value ? '0' : '1') + '">'
+      + (value ? '清除' : '标记') + '</button>';
+  }
+
   function renderChallenges() {
     return paintCurrent(api('/api/view/challenges'), function (data) {
       var html = '<p class="small">目标次数取自官方条件文案（如「通关剧情3次」）；没有条件文案的 '
@@ -5939,15 +5952,20 @@ function renderSectionDetail() {
           + group.total + ' 条 · ' + esc(group.table) + '）</span></h2>'
           + '<div class="toolbar"><button data-fill="' + esc(group.table) + '">按目标补满</button>'
           + '<button data-zero="' + esc(group.table) + '">全部清零</button></div>'
-          + '<table><thead><tr><th>条件</th><th>目标</th><th>已达成</th><th>领取时间</th></tr></thead><tbody>';
+          + '<table><thead><tr><th>条件</th><th>目标</th><th>已达成</th>'
+          + '<th>达成标志</th><th>领取标志</th></tr></thead><tbody>';
         group.rows.forEach(function (row) {
+          // 游戏判定「是否达成」同时看 clearedCount 和 clearedAt；
+          // 有 receivedAt 则视为已领取（missions.js:46 直接判不可再达成）。
           html += '<tr><td><b>' + esc(nl(row.label)) + '</b> <span class="small">#'
             + esc(row.challengeId) + '</span></td>'
             + '<td class="num">' + (row.target === null || row.target === undefined ? '—' : row.target) + '</td>'
             + '<td><input data-ch type="number" min="0" value="' + esc(row.clearedCount) + '"> '
             + '<button class="mini" data-apply-ch="' + esc(group.table) + '" data-id="'
             + esc(row.challengeId) + '">应用</button></td>'
-            + '<td class="small">' + esc(row.receivedAt || '') + '</td></tr>';
+            + '<td>' + stampCell(group.table, row.challengeId, 'clearedAt', row.clearedAt) + '</td>'
+            + '<td>' + stampCell(group.table, row.challengeId, 'receivedAt', row.receivedAt) + '</td>'
+            + '</tr>';
         });
         html += '</tbody></table></section>';
       });
@@ -5959,6 +5977,16 @@ function renderSectionDetail() {
           if (value === null) { return; }
           edit([{ op: 'challenge.set', table: button.getAttribute('data-apply-ch'),
             challengeId: Number(button.getAttribute('data-id')), clearedCount: value }]);
+        });
+      });
+      // 达成 / 领取时间戳：标记用当前系统时间，清除就是删掉这个键。
+      $('main').querySelectorAll('[data-chal-stamp]').forEach(function (button) {
+        button.addEventListener('click', function () {
+          var op = { op: 'challenge.set', table: button.getAttribute('data-chal-stamp'),
+                     challengeId: Number(button.getAttribute('data-chal-stamp-id')) };
+          op[button.getAttribute('data-chal-stamp-field')] =
+            button.getAttribute('data-chal-stamp-to') === '1';
+          edit([op]);
         });
       });
       $('main').querySelectorAll('[data-fill]').forEach(function (button) {
