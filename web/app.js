@@ -792,11 +792,14 @@
       + '<button class="mini" data-apply>应用</button></div>';
   }
 
+  // 当前值只读显示，写入框留空。
+  // 一个框既显示服务端值又缓存用户输入，重绘后会把新值顶回旧值。
   function numberRow(spec, label, extra) {
+    var shown = (spec.value === null || spec.value === undefined) ? '—' : fmt(spec.value);
     return '<div class="fieldRow" data-spec=\'' + esc(JSON.stringify(spec)) + '\'>'
       + '<label>' + esc(label) + '</label>'
-      + '<input data-field type="number" min="0" value="'
-      + esc(spec.value === null || spec.value === undefined ? '' : spec.value) + '">'
+      + '<span class="num" data-real>' + esc(shown) + '</span>'
+      + '<input data-field type="number" min="0" placeholder="新值" value="">'
       + (extra || '') + '<button class="mini" data-apply>应用</button></div>';
   }
 
