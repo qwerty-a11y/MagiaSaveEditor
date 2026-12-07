@@ -659,10 +659,15 @@
 
   // ------------------------------------------------------------ 资源与状态
 
+  // 当前值只读显示，写入框留空：一个框同时显示服务端值又会缓存用户输入，
+  // 重绘后会把新值顶回旧值。
   function arenaRow(label, field, data) {
+    var raw = data[field];
+    var shown = (raw === null || raw === undefined) ? '—' : fmt(raw);
     return '<div class="kv"><span>' + esc(label) + '</span><span class="statEdit">'
-      + '<input data-res-arena-field="' + field + '" type="number" min="0" value="'
-      + esc(data[field] === null || data[field] === undefined ? 0 : data[field]) + '">'
+      + '<span class="num" data-real>' + esc(shown) + '</span>'
+      + '<input data-res-arena-field="' + field + '" type="number" min="0"'
+      + ' placeholder="新值" value="">'
       + '<button class="mini" data-res-arena-save="' + field + '">应用</button></span></div>';
   }
 
@@ -4279,8 +4284,6 @@ function renderCharaDetail() {
 
   function treeLeft(x) { return (x - 1) * TREE.cellW + TREE.padX + TREE_OFF_X; }
   function treeTop(y) { return (y - 1) * TREE.cellH + TREE.padY + TREE_OFF_Y; }
-  function treeMidX(x) { return treeLeft(x) + TREE.nodeW / 2; }
-  function treeBottom(y) { return treeTop(y) + TREE.nodeH; }
 
   // 两节点之间的折线路径
   function treeEdgePath(fromX, fromY, toX, toY) {
@@ -5189,18 +5192,7 @@ function renderSectionDetail() {
     return html;
   }
 
-  function branchKindLabel(kind) {
-    if (kind === 'quest') { return '通关前置'; }
-    if (kind === 'item') { return '持有道具'; }
-    if (kind === 'alternative') { return '选择分支'; }
-    return kind;
-  }
-
   // ---- 分支活动标签页
-  function btTab(key, label, current) {
-    return '<button class="mini' + (key === current ? ' on' : '') + '" data-ev-tab="'
-      + key + '">' + esc(label) + '</button>';
-  }
 
   function branchAltIndex(branch) {
     var byAlt = {};
@@ -6074,64 +6066,6 @@ function renderSectionDetail() {
         button.addEventListener('click', function () {
           edit([{ op: 'challenge.clear', table: button.getAttribute('data-zero'), clearedCount: 0 }]);
         });
-      });
-    });
-  }
-
-  // ------------------------------------------------------------ 扭蛋
-
-  function renderGacha() {
-    return paintCurrent(api('/api/view/gacha'), function (data) {
-      var html = '<section class="panel"><h2>扭蛋计数（userGachaKindList）</h2>'
-        + '<div class="toolbar"><button data-reset>全部 kinds 总次数清零</button>'
-        + '<span class="spacer"></span><span class="small">每行可单独设置总次数</span></div>'
-        + '<table><thead><tr><th>gachaKindId</th><th>总次数</th><th>日</th><th>周</th><th>月</th><th>最近</th></tr></thead><tbody>';
-      data.kinds.forEach(function (row) {
-        html += '<tr><td><b>' + esc(row.label || '扭蛋种类') + '</b> <span class="small">#'
-          + esc(row.gachaKindId) + '</span></td>'
-          + '<td><input data-gk="' + esc(row.gachaKindId) + '" type="number" min="0" value="'
-          + esc(row.totalCount) + '"> <button class="mini" data-apply-gk="' + esc(row.gachaKindId)
-          + '">应用</button></td>'
-          + '<td class="num">' + fmt(row.dailyCount) + '</td><td class="num">' + fmt(row.weeklyCount)
-          + '</td><td class="num">' + fmt(row.monthlyCount) + '</td><td class="small">'
-          + esc(row.recentGachaAt || '') + '</td></tr>';
-      });
-      html += '</tbody></table></section>';
-      html += '<section class="panel"><h2>扭蛋组（userGachaGroupList）</h2>'
-        + '<table><thead><tr><th>gachaGroupId</th><th>count</th><th>paid</th><th>总次数</th><th>日</th><th>最近</th></tr></thead><tbody>';
-      data.groups.forEach(function (row) {
-        html += '<tr><td><b>' + esc(row.label || '扭蛋组') + '</b> <span class="small">#'
-          + esc(row.gachaGroupId) + '</span></td>'
-          + '<td><input data-gg="' + esc(row.gachaGroupId) + '" type="number" min="0" value="'
-          + esc(row.count) + '"> <button class="mini" data-apply-gg="' + esc(row.gachaGroupId)
-          + '">应用</button></td>'
-          + '<td class="num">' + fmt(row.paid) + '</td><td class="num">' + fmt(row.totalCount)
-          + '</td><td class="num">' + fmt(row.dailyCount) + '</td><td class="small">'
-          + esc(row.recentGachaAt || '') + '</td></tr>';
-      });
-      html += '</tbody></table></section>';
-      html += '<p class="small">扭蛋回执：' + fmt(data.receiptCount) + ' 条</p>';
-      $('main').innerHTML = html;
-      $('main').querySelectorAll('[data-apply-gk]').forEach(function (button) {
-        button.addEventListener('click', function () {
-          var input = button.closest('tr').querySelector('[data-gk]');
-          var value = readRequiredInteger(input);
-          if (value === null) { return; }
-          edit([{ op: 'gacha.set', field: 'totalCount', value: value,
-            gachaKindId: Number(button.getAttribute('data-apply-gk')) }]);
-        });
-      });
-      $('main').querySelectorAll('[data-apply-gg]').forEach(function (button) {
-        button.addEventListener('click', function () {
-          var input = button.closest('tr').querySelector('[data-gg]');
-          var value = readRequiredInteger(input);
-          if (value === null) { return; }
-          edit([{ op: 'gacha.set', field: 'count', value: value,
-            gachaGroupId: Number(button.getAttribute('data-apply-gg')) }]);
-        });
-      });
-      $('main').querySelector('[data-reset]').addEventListener('click', function () {
-        edit([{ op: 'gacha.set', field: 'totalCount', value: 0, all: true }]);
       });
     });
   }
