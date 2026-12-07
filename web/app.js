@@ -538,21 +538,92 @@
     }
   }
 
+  // 跨重绘保留的搜索状态：值是用户正在打的字，caret 是光标位。
+  var SEARCH = { timer: null, typingFor: null, value: '', caret: 0, focusWanted: false };
+
+  // 搜索框：防抖后重绘列表，但不能打断输入。
+  //
+  // 原来的做法是 reload() 整页重绘——输入框自己被 innerHTML 换掉，
+  // 焦点丢失、光标归位，连续打字时被半路截断；而且搜索框在 KEEP_SKIP 里
+  // （刻意不参与输入保全，免得回写和连续输入打架），重绘后它的值会回到
+  // page.q 的旧值，等于把用户刚打的字吃掉。
+  //
+  // 现在：记下输入进度（值 + 光标位置），重绘完把同一个输入框接回来，
+  // 焦点和光标都还原；用户还在打字就把下一次防抖往后推，等停手再刷新。
   function searchBox(tabId, placeholder, reload) {
     var page = pageOf(tabId);
     var input = $('main').querySelector('[data-search]');
     if (!input) { return; }
-    input.value = page.q || '';
-    var timer = null;
+
+    // 正在连续输入期间不覆盖用户当前值
+    if (SEARCH.typingFor === tabId) {
+      input.value = SEARCH.value;
+    } else {
+      input.value = page.q || '';
+    }
+
+    function commit() {
+      var value = input.value.trim();
+      if (value === (page.q || '')) { SEARCH.timer = null; return; }
+      page.q = value;
+      page.offset = 0;
+      SEARCH.typingFor = tabId;
+      SEARCH.value = input.value;
+      SEARCH.caret = input.selectionStart;
+      SEARCH.timer = null;
+      reload();
+    }
+
+    // 移动端软键盘不保证有回车键，必须给一个能点的提交按钮。
+    //
+    // 六处搜索框共用这个函数，按钮在这里统一插一次；包一层 .searchGo 容器
+    // 而不是依赖父元素是 .toolbar——结晶页那种不带 toolbar 的布局也能用，
+    // 且容器自身是 flex，塞进任何父容器都不会撑破。
+    if (!input.parentNode.classList || !input.parentNode.classList.contains('searchGo')) {
+      var wrap = document.createElement('span');
+      wrap.className = 'searchGo';
+      input.parentNode.insertBefore(wrap, input);
+      wrap.appendChild(input);
+      var go = document.createElement('button');
+      go.className = 'mini';
+      go.type = 'button';
+      go.setAttribute('data-search-go', '1');
+      go.textContent = '搜索';
+      wrap.appendChild(go);
+      go.addEventListener('click', function () {
+        if (SEARCH.timer) { clearTimeout(SEARCH.timer); SEARCH.timer = null; }
+        commit();
+      });
+    }
+
     input.addEventListener('input', function () {
-      if (timer) { clearTimeout(timer); }
-      timer = setTimeout(function () {
-        page.q = input.value.trim();
-        page.offset = 0;
-        reload();
-      }, 260);
+      SEARCH.value = input.value;
+      SEARCH.caret = input.selectionStart;
+      SEARCH.typingFor = tabId;
+      if (SEARCH.timer) { clearTimeout(SEARCH.timer); }
+      SEARCH.timer = setTimeout(commit, 300);
     });
+    // 失去焦点时立刻提交，不用等防抖
+    input.addEventListener('blur', function () {
+      if (SEARCH.timer) { clearTimeout(SEARCH.timer); }
+      commit();
+    });
+    // 回车立刻搜，符合直觉
+    input.addEventListener('keydown', function (event) {
+      if (event.key !== 'Enter') { return; }
+      event.preventDefault();
+      if (SEARCH.timer) { clearTimeout(SEARCH.timer); }
+      commit();
+    });
+    // 重绘后接回焦点与光标，让用户可以接着打
+    if (SEARCH.typingFor === tabId && SEARCH.focusWanted) {
+      input.focus();
+      try { input.setSelectionRange(SEARCH.caret, SEARCH.caret); } catch (e) { /* number 类型不支持 */ }
+      SEARCH.focusWanted = false;
+    }
+    input.addEventListener('focus', function () { SEARCH.focusWanted = true; });
   }
+
 
   // ------------------------------------------------------------ 概览
 
@@ -1144,6 +1215,7 @@
       + '</div>'
       + '<div class="tlLibrary">'
       + '<div class="toolbar"><input type="text" data-tl-search placeholder="搜索活动名 / 活动号 / 道具名">'
+      + '<button class="mini" type="button" data-tl-search-go="1">搜索</button>'
       + '<select data-tl-family><option value="">来源：全部</option></select>'
       + '<span class="spacer"></span><span class="small" data-tl-count></span></div>'
       + '<div class="tlList" data-tl-list><div class="empty">载入中…</div></div>'
@@ -1355,6 +1427,15 @@
       state.query = search.value;
       renderList();
     });
+    // 移动端提交按钮：确认当前输入并收起软键盘
+    var searchGo = host.querySelector('[data-tl-search-go]');
+    if (searchGo) {
+      searchGo.addEventListener('click', function () {
+        state.query = search.value;
+        renderList();
+        if (search.blur) { search.blur(); }
+      });
+    }
     var familySelect = host.querySelector('[data-tl-family]');
     familySelect.addEventListener('change', function () {
       state.family = familySelect.value;
@@ -1577,6 +1658,7 @@
       var html = itemActionBar(scope, 'family')
         + '<div class="toolbar">' + itemCrumb()
         + '<input type="text" data-filter placeholder="过滤活动名">'
+        + '<button class="mini" type="button" data-filter-go="1">搜索</button>'
         + '<span class="spacer"></span><span class="small">' + data.total + ' 组活动</span></div>'
         + '<div class="grid wide">';
       (data.groups || []).forEach(function (group) {
@@ -1592,14 +1674,27 @@
       bindItemActionBar(scope);
       var filter = $('main').querySelector('[data-filter]');
       if (filter) {
-        filter.addEventListener('keydown', function (event) {
-          if (event.key !== 'Enter') { return; }
+        // 这个框原先是「只认回车」的即时过滤，移动端没有回车键就用不了。
+        // 抽成 applyFilter，回车和按钮共用。
+        function applyFilter() {
           var term = (filter.value || '').trim().toLowerCase();
           $('main').querySelectorAll('[data-group]').forEach(function (tile) {
             var name = tile.querySelector('.name').textContent.toLowerCase();
             tile.style.display = (!term || name.indexOf(term) >= 0) ? '' : 'none';
           });
+        }
+        filter.addEventListener('keydown', function (event) {
+          if (event.key !== 'Enter') { return; }
+          event.preventDefault();
+          applyFilter();
         });
+        var filterGo = $('main').querySelector('[data-filter-go]');
+        if (filterGo) {
+          filterGo.addEventListener('click', function () {
+            applyFilter();
+            if (filter.blur) { filter.blur(); }
+          });
+        }
       }
       $('main').querySelectorAll('[data-group]').forEach(function (tile) {
         tile.addEventListener('click', function () {
@@ -2686,6 +2781,7 @@ function renderCharaDetail() {
         + pieceOrderSelect(filter.order)
         + '<input type="text" data-keyword-filter placeholder="技能关键词" value="'
         + esc(filter.keyword || '') + '">'
+        + '<button class="mini" type="button" data-keyword-filter-go="1">搜索</button>'
         + (results[1].partial ? '<span class="small">角色列表未完整载入</span>' : '')
         + '<button data-add>添加记忆结晶…</button>'
         + '<button data-all-piece>全部等级设为…</button><span class="spacer"></span>'
@@ -2754,8 +2850,18 @@ function renderCharaDetail() {
         };
         keywordInput.addEventListener('change', applyKeyword);
         keywordInput.addEventListener('keydown', function (event) {
-          if (event.key === 'Enter') { applyKeyword(); }
+          if (event.key !== 'Enter') { return; }
+          event.preventDefault();
+          applyKeyword();
         });
+        // 移动端软键盘没有回车键，靠这个按钮提交
+        var keywordGo = $('main').querySelector('[data-keyword-filter-go]');
+        if (keywordGo) {
+          keywordGo.addEventListener('click', function () {
+            applyKeyword();
+            if (keywordInput.blur) { keywordInput.blur(); }
+          });
+        }
       }
       var limitSelect = $('main').querySelector('[data-limit-filter]');
       if (limitSelect) {
@@ -3741,6 +3847,7 @@ function renderCharaDetail() {
           + pieceOrderSelect(filter.order)
           + '<input type="text" data-pick-keyword placeholder="技能关键词" value="'
           + esc(filter.keyword) + '">'
+          + '<button class="mini" type="button" data-pick-keyword-go="1">搜索</button>'
           + '<select data-pick-stats>'
           + '<option value="lv1"' + (filter.statsMode === 'lv1' ? ' selected' : '') + '>数值：1 级</option>'
           + '<option value="max"' + (filter.statsMode === 'max' ? ' selected' : '') + '>数值：满级</option>'
@@ -3836,6 +3943,14 @@ function renderCharaDetail() {
               if (host._reload) { host._reload(); }
             }
           });
+          // 移动端软键盘没有回车键，靠这个按钮提交
+          var keywordGo = host.querySelector('[data-pick-keyword-go]');
+          if (keywordGo) {
+            keywordGo.addEventListener('click', function () {
+              filter.keyword = keyword.value.trim();
+              if (host._reload) { host._reload(); }
+            });
+          }
         }
         host.querySelectorAll('[data-add]').forEach(function (button, index) {
           button.addEventListener('click', function (event) {
@@ -5806,7 +5921,10 @@ function renderSectionDetail() {
       if (!groups.some(function (group) { return group.label === S.giftTab; })) {
         S.giftTab = groups[0].label;
       }
+      // 这个搜索是纯前端过滤、不重绘，输入即生效；按钮只为移动端补一个
+      // 可点的提交途径（软键盘不保证有回车键）。
       var html = '<div class="toolbar"><input type="search" data-search aria-label="搜索全部养成素材" placeholder="搜索全部素材名称或 ID">'
+        + '<button class="mini" type="button" data-search-go="1">搜索</button>'
         + '<span class="spacer"></span><span class="small" role="status" data-summary></span></div><div class="subtabs">';
       groups.forEach(function (group) {
         html += '<button class="subtab" data-gift-tab="' + esc(group.label) + '">' + esc(group.label)
@@ -5863,6 +5981,21 @@ function renderSectionDetail() {
         });
       });
       search.addEventListener('input', function () { page.q = search.value; showRows(); });
+      // 移动端点按钮：收起软键盘并确保已按当前内容筛过
+      var goGift = host.querySelector('[data-search-go]');
+      if (goGift) {
+        goGift.addEventListener('click', function () {
+          page.q = search.value;
+          showRows();
+          if (search.blur) { search.blur(); }
+        });
+      }
+      search.addEventListener('keydown', function (event) {
+        if (event.key !== 'Enter') { return; }
+        event.preventDefault();
+        page.q = search.value;
+        showRows();
+      });
       showRows();
     });
   }

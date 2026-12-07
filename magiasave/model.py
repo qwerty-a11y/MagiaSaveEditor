@@ -5640,15 +5640,11 @@ class Editor:
                 if int(row.get("clearedCount") or 0) != 0:
                     row["clearedCount"] = 0
                     dirty = True
-                # 这两个键是「达成 / 领取」时才出现的。基线里有就还原成原值
-                # （scene0 这类任务原本就带时间戳），没有则删键。
-                base_chal = (self._challenge_owner(challenge_id, self._tx_snapshot()) or (None, None))[1]
+                # 这两个键只在「达成 / 领取」时才该有值。重置就是清掉，
+                # 不还原成打开存档时的值——否则打开一份已通关的存档再重置，
+                # 任务会停在「已达成」。
                 for field in ("clearedAt", "receivedAt"):
-                    if base_chal and field in base_chal:
-                        if row.get(field) != base_chal.get(field):
-                            row[field] = base_chal.get(field)
-                            dirty = True
-                    elif field in row:
+                    if field in row:
                         row.pop(field, None)
                         dirty = True
             else:
@@ -5700,18 +5696,17 @@ class Editor:
                     extra.add("state.userSectionList")
                     touched += 1
                     continue
-                # 逐字段还原成打开存档时的样子：原本已通关的就保持通关，
-                # 原本没有 clearedAt 的就把这个键删掉。
+                # 重置就是清空，不是「退回打开存档时的样子」：
+                # 进度类字段一律写成未通关，时间戳键删掉。
+                # canPlay 是解锁状态而不是进度，重置不动它——否则会把
+                # 本来能打的活动变成打不了。
                 dirty = False
-                base_row = self._section_owner(sid) or {}
-                for field in ("cleared", "clearedAt", "canPlay"):
-                    if field in base_row:
-                        if row.get(field) != base_row.get(field):
-                            row[field] = base_row.get(field)
-                            dirty = True
-                    elif field in row:
-                        row.pop(field, None)
-                        dirty = True
+                if row.get("cleared") is not False:
+                    row["cleared"] = False
+                    dirty = True
+                if "clearedAt" in row:
+                    row.pop("clearedAt", None)
+                    dirty = True
                 if dirty:
                     touched += 1
                     section_cleared.add(int(item.get("id")))
@@ -5731,17 +5726,27 @@ class Editor:
                     touched += 1
                     continue
                 dirty = False
-                base_row = self._battle_owner(qid) or {}
-                # 全部还原成打开存档时的值；基线里没有的键删掉
-                for field in ("cleared", "clearCount", "rewardDone", "maxDamage",
-                              "firstClearedAt", "lastClearedAt",
-                              "missionStatus1", "missionStatus2", "missionStatus3"):
-                    if field in base_row:
-                        if row.get(field) != base_row.get(field):
-                            row[field] = base_row.get(field)
-                            dirty = True
-                    elif field in row:
+                # 重置为「没打过」：通关、次数、奖励、伤害、首通时间全部清空。
+                # 三个任务条件回到 NON_CLEAR（该条件不存在时才是 NONE，
+                # 那是关卡的固有属性，不由重置决定）。
+                if row.get("cleared") is not False:
+                    row["cleared"] = False
+                    dirty = True
+                for field, value in (("clearCount", 0), ("rewardDone", False),
+                                     ("maxDamage", 0)):
+                    if row.get(field) != value:
+                        row[field] = value
+                        dirty = True
+                for field in ("firstClearedAt", "lastClearedAt"):
+                    if field in row:
                         row.pop(field, None)
+                        dirty = True
+                for index in (1, 2, 3):
+                    key_name = "missionStatus%d" % index
+                    if row.get(key_name) == "NONE":
+                        continue        # 关卡本身没有这条条件
+                    if row.get(key_name) != "NON_CLEAR":
+                        row[key_name] = "NON_CLEAR"
                         dirty = True
                 if dirty:
                     touched += 1

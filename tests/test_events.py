@@ -151,11 +151,25 @@ def main():
           str(detail["quests"][0]["missions"][0]))
 
     # ---- 单项编辑
+    # 重置的语义是「清空」，不是「退回打开存档时的样子」。
+    # 后者会让重置结果取决于你打开的是哪份存档——打开一份已通关的档再重置，
+    # 进度会停在通关状态，用户看到的就是「重置没生效」。
     ed.apply([{"op": "event.reset", "key": "daily-tower:1010", "scope": "all"}])
     detail = ed.event_detail("daily-tower:1010")
     check("重置到未通",
           all(not q["cleared"] for q in detail["quests"])
           and all(not s["cleared"] for s in detail["sections"]))
+    check("重置清空通关次数", all(not q["clearCount"] for q in detail["quests"]))
+    check("重置清空首通奖励", all(not q["rewardDone"] for q in detail["quests"]))
+    # 关键回归：先全通，再重置，必须真的回到空
+    ed.apply([{"op": "event.clear", "key": "daily-tower:1010", "scope": "all"}])
+    ed.apply([{"op": "event.reset", "key": "daily-tower:1010", "scope": "all"}])
+    detail = ed.event_detail("daily-tower:1010")
+    check("全通后再重置仍然清空",
+          all(not q["cleared"] for q in detail["quests"])
+          and all(not q["clearCount"] for q in detail["quests"])
+          and all(not s["cleared"] for s in detail["sections"]),
+          "剩 %d 关已通" % sum(1 for q in detail["quests"] if q["cleared"]))
 
     quest_id = detail["groups"][0]["quests"][0]["questBattleId"]
     ed.apply([{"op": "event.questSet", "key": "daily-tower:1010",

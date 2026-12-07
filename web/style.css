@@ -1138,3 +1138,9 @@ button.treeNode.tree-need-choice.tree-need-item::after {
 .heartStep.passed b { color: #b98a3e; }
 .heartStep.on { border-color: #d06a3a; background: #3a2418; color: #ffb44d; }
 .heartStep.on b { color: #ffb44d; }
+
+/* 搜索框 + 提交按钮：包一层应是 flex，塞进 toolbar 或裸容器都不会撑破。
+   移动端软键盘没有回车键，这个按钮是唯一的提交途径。 */
+.searchGo { display: inline-flex; align-items: center; gap: 6px;
+  max-width: 100%; }
+.searchGo input { min-width: 0; }
