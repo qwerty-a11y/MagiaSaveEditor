@@ -538,90 +538,43 @@
     }
   }
 
-  // 跨重绘保留的搜索状态：值是用户正在打的字，caret 是光标位。
-  var SEARCH = { timer: null, typingFor: null, value: '', caret: 0, focusWanted: false };
-
-  // 搜索框：防抖后重绘列表，但不能打断输入。
+  // 搜索框：只在「提交」时生效，不做实时搜索。
   //
-  // 原来的做法是 reload() 整页重绘——输入框自己被 innerHTML 换掉，
-  // 焦点丢失、光标归位，连续打字时被半路截断；而且搜索框在 KEEP_SKIP 里
-  // （刻意不参与输入保全，免得回写和连续输入打架），重绘后它的值会回到
-  // page.q 的旧值，等于把用户刚打的字吃掉。
+  // 实时搜索要求列表容器与搜索框分离——本项目所有内容都在 #main 里，
+  // 每次刷新都会整块重建 DOM，输入框必然被销毁，焦点与输入法组字状态
+  // 随之丢失。在“打字时自动刷新”和“刷新时保住输入框”之间做任何折中，
+  // 都只是把断裂推迟一帧，用户仍会打到一半被打断。
   //
-  // 现在：记下输入进度（值 + 光标位置），重绘完把同一个输入框接回来，
-  // 焦点和光标都还原；用户还在打字就把下一次防抖往后推，等停手再刷新。
+  // 所以这里回到最朴素的方式：输入框只负责收集文本，按回车或点「搜索」
+  // 才发起一次刷新，刷新后输入框重建但内容由 page.q 回填，视觉上连续。
   function searchBox(tabId, placeholder, reload) {
     var page = pageOf(tabId);
     var input = $('main').querySelector('[data-search]');
     if (!input) { return; }
+    input.value = page.q || '';
 
-    // 正在连续输入期间不覆盖用户当前值
-    if (SEARCH.typingFor === tabId) {
-      input.value = SEARCH.value;
-    } else {
-      input.value = page.q || '';
-    }
-
-    function commit() {
+    function submit() {
       var value = input.value.trim();
-      if (value === (page.q || '')) { SEARCH.timer = null; return; }
+      if (value === (page.q || '')) { return; }
       page.q = value;
       page.offset = 0;
-      SEARCH.typingFor = tabId;
-      SEARCH.value = input.value;
-      SEARCH.caret = input.selectionStart;
-      SEARCH.timer = null;
       reload();
     }
 
-    // 移动端软键盘不保证有回车键，必须给一个能点的提交按钮。
-    //
-    // 六处搜索框共用这个函数，按钮在这里统一插一次；包一层 .searchGo 容器
-    // 而不是依赖父元素是 .toolbar——结晶页那种不带 toolbar 的布局也能用，
-    // 且容器自身是 flex，塞进任何父容器都不会撑破。
-    if (!input.parentNode.classList || !input.parentNode.classList.contains('searchGo')) {
-      var wrap = document.createElement('span');
-      wrap.className = 'searchGo';
-      input.parentNode.insertBefore(wrap, input);
-      wrap.appendChild(input);
-      var go = document.createElement('button');
-      go.className = 'mini';
-      go.type = 'button';
-      go.setAttribute('data-search-go', '1');
-      go.textContent = '搜索';
-      wrap.appendChild(go);
-      go.addEventListener('click', function () {
-        if (SEARCH.timer) { clearTimeout(SEARCH.timer); SEARCH.timer = null; }
-        commit();
-      });
-    }
+    // 按钮由这里生成，不依赖各页面模板先写好。
+    // 移动端软键盘不保证有回车键，没有这个按钮就没法提交。
+    var go = document.createElement('button');
+    go.className = 'mini';
+    go.type = 'button';
+    go.textContent = '搜索';
+    input.parentNode.insertBefore(go, input.nextSibling);
+    go.addEventListener('click', submit);
 
-    input.addEventListener('input', function () {
-      SEARCH.value = input.value;
-      SEARCH.caret = input.selectionStart;
-      SEARCH.typingFor = tabId;
-      if (SEARCH.timer) { clearTimeout(SEARCH.timer); }
-      SEARCH.timer = setTimeout(commit, 300);
-    });
-    // 失去焦点时立刻提交，不用等防抖
-    input.addEventListener('blur', function () {
-      if (SEARCH.timer) { clearTimeout(SEARCH.timer); }
-      commit();
-    });
-    // 回车立刻搜，符合直觉
     input.addEventListener('keydown', function (event) {
       if (event.key !== 'Enter') { return; }
       event.preventDefault();
-      if (SEARCH.timer) { clearTimeout(SEARCH.timer); }
-      commit();
+      submit();
     });
-    // 重绘后接回焦点与光标，让用户可以接着打
-    if (SEARCH.typingFor === tabId && SEARCH.focusWanted) {
-      input.focus();
-      try { input.setSelectionRange(SEARCH.caret, SEARCH.caret); } catch (e) { /* number 类型不支持 */ }
-      SEARCH.focusWanted = false;
-    }
-    input.addEventListener('focus', function () { SEARCH.focusWanted = true; });
   }
 
 

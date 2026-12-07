@@ -65,6 +65,9 @@ button:hover { border-color: var(--accent); }
 button.primary { background: linear-gradient(135deg, var(--accent), var(--accent-2)); color: #17121f; font-weight: 700; border: none; }
 button.ghost { background: transparent; }
 button.mini { padding: 3px 9px; font-size: 12px; }
+/* 工具栏里的按钮会被 input 的 width:100% 挤成竖排文字。
+   让它们不参与伸缩、也不允许折行。 */
+.toolbar button { flex: none; white-space: nowrap; }
 button:disabled { opacity: .45; cursor: not-allowed; }
 
 .badge {
@@ -132,7 +135,10 @@ td.num { font-variant-numeric: tabular-nums; }
 td input[type=number] { width: 110px; }
 
 .toolbar { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 12px; }
-.toolbar input[type=text], .toolbar input[type=search] { max-width: 320px; }
+/* 输入框的 width:100% 在 flex 行里会挤掉同行控件；给它一个可收缩的基准宽度。 */
+.toolbar input[type=text], .toolbar input[type=search],
+.toolbar input[type=number] { width: auto; flex: 1 1 180px; min-width: 120px; max-width: 320px; }
+.toolbar select { flex: none; }
 .toolbar .spacer { flex: 1; }
 
 .pager { display: flex; gap: 8px; align-items: center; margin-top: 12px; color: var(--muted); }
@@ -1139,8 +1145,3 @@ button.treeNode.tree-need-choice.tree-need-item::after {
 .heartStep.on { border-color: #d06a3a; background: #3a2418; color: #ffb44d; }
 .heartStep.on b { color: #ffb44d; }
 
-/* 搜索框 + 提交按钮：包一层应是 flex，塞进 toolbar 或裸容器都不会撑破。
-   移动端软键盘没有回车键，这个按钮是唯一的提交途径。 */
-.searchGo { display: inline-flex; align-items: center; gap: 6px;
-  max-width: 100%; }
-.searchGo input { min-width: 0; }
