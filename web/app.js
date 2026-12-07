@@ -4478,7 +4478,8 @@ function renderSectionDetail() {
     'arena': '竞技场', 'extermination': '歼灭战', 'museum': '战斗博物馆',
     'scene0': 'scene0 任务', 'puella': 'Puella Historia',
     'puella-pillar': '明日之柱', 'walpurgis': '瓦尔普吉斯', 'story-raid': '剧情 Raid',
-    'single-raid': '单人 Raid', 'other': '其他'
+    'single-raid': '单人 Raid', 'login-story': '登录剧情',
+    'side-story': '支线剧情', 'other': '其他'
   };
 
   function eventFamilyLabel(key) {
@@ -4779,6 +4780,34 @@ function renderSectionDetail() {
       parts.push('缺：' + n.missing.map(function (m) { return m.text; }).join('；'));
     }
     return parts.join('\n');
+  }
+
+  // ---- 登录剧情：进度就是 userQuestAdventureList 里 adventureId 行的有无
+  function adventureListHtml(d) {
+    var seen = d.adventures.filter(function (a) { return a.present; }).length;
+    var html = '<section class="panel"><h2>剧情进度 <span class="small">'
+      + seen + ' / ' + d.adventures.length + '</span></h2>'
+      + '<p class="small">每一话在存档里对应的是一条观看记录：有记录就是看过，'
+      + '没有就是没看过。标记为「未看」会删掉那条记录。</p>'
+      + '<div class="row">'
+      + '<button class="mini" data-adv-all="1">全部标记已看</button>'
+      + '<button class="mini" data-adv-all="0">全部标记未看</button>'
+      + '</div>'
+      + '<table class="miniTable"><thead><tr>'
+      + '<th>话</th><th>记录</th><th>状态</th><th>操作</th></tr></thead><tbody>';
+    d.adventures.forEach(function (a) {
+      html += '<tr class="' + (a.present ? 'doneRow' : '') + '">'
+        + '<td><b>' + esc(a.title || ('#' + a.index)) + '</b>'
+        + '<div class="small">' + esc(a.adventureId) + '</div></td>'
+        + '<td class="small">' + (a.present
+          ? (a.skipped ? '已跳过' : '已看完') : '无记录') + '</td>'
+        + '<td>' + (a.present ? '<span class="tag ok">已看</span>'
+          : '<span class="tag">未看</span>') + '</td>'
+        + '<td><button class="mini" data-adv="' + esc(a.adventureId) + '"'
+        + ' data-adv-to="' + (a.present ? '0' : '1') + '">'
+        + (a.present ? '标记未看' : '标记已看') + '</button></td></tr>';
+    });
+    return html + '</tbody></table></section>';
   }
 
   // ---- 心魔战（GROUPBATTLE）
@@ -5178,6 +5207,11 @@ function renderSectionDetail() {
       if (!d.branch && (d.quests.length || d.sections.length)) {
         evTabs.push({ id: 'quests', label: '关卡与剧情 (' + d.quests.length + ')' });
       }
+      if (d.adventureMode && d.adventures.length) {
+        var seenCount = d.adventures.filter(function (a) { return a.present; }).length;
+        evTabs.push({ id: 'story', label: '剧情进度 (' + seenCount
+          + '/' + d.adventures.length + ')' });
+      }
       if (d.arena) {
         evTabs.push({ id: 'arena', label: '竞技场' });
       }
@@ -5294,6 +5328,11 @@ function renderSectionDetail() {
           heartStateHtml(d.heart));
       }
 
+      // ---- 登录剧情：每一话就是 adventureId 一行的有无
+      if (evTab === 'story' && d.adventureMode) {
+        html += adventureListHtml(d);
+      }
+
       // 竞技场：字段横跨 userArenaBattle 与 gameUser，两处都读，这里直接可改
       if (d.arena) {
         html += '<section class="panel"><h2>竞技场状态'
@@ -5363,7 +5402,7 @@ function renderSectionDetail() {
       }
 
       if (!d.sections.length && !d.quests.length && !d.challenges.length
-          && !d.arena && !d.heart) {
+          && !d.arena && !d.heart && !d.adventures.length) {
         html += '<section class="panel"><h2>没有独立状态字段</h2>'
           + '<p class="small">' + esc(eventFamilyLabel(d.family))
           + ' 在数据包里只有活动条目，没有小节、战斗或挑战行，存档也没有对应状态。</p></section>';
@@ -5541,6 +5580,27 @@ function renderSectionDetail() {
                   clearedCount: done, count: target }]);
         });
       });
+      // 登录剧情：单话与批量
+      $('main').querySelectorAll('[data-adv]').forEach(function (button) {
+        button.addEventListener('click', function () {
+          edit([{ op: 'event.adventureSet', key: d.key,
+                  adventureId: button.getAttribute('data-adv'),
+                  seen: button.getAttribute('data-adv-to') === '1' }]);
+        });
+      });
+      $('main').querySelectorAll('[data-adv-all]').forEach(function (button) {
+        button.addEventListener('click', function () {
+          var want = button.getAttribute('data-adv-all') === '1';
+          var ops = d.adventures
+            .filter(function (a) { return a.present !== want; })
+            .map(function (a) {
+              return { op: 'event.adventureSet', key: d.key,
+                       adventureId: a.adventureId, seen: want };
+            });
+          if (!ops.length) { toast('已经全部是这个状态'); return; }
+          edit(ops);
+        });
+      });
       // 心魔战：单字段写入
       $('main').querySelectorAll('[data-heart-save]').forEach(function (button) {
         button.addEventListener('click', function () {
@@ -5615,6 +5675,7 @@ function renderSectionDetail() {
               + ' (' + f.count + ')</option>';
           }).join('')
         + '</select>'
+        + '<button class="mini" data-event-timeline="1">按时间线浏览</button>'
         + '<span class="spacer"></span>'
         + '<span class="small">' + data.total + ' / ' + data.catalogTotal + ' 个活动</span></div>';
 
@@ -5686,7 +5747,36 @@ function renderSectionDetail() {
           edit([{ op: 'event.reset', key: b.getAttribute('data-event-reset') }]);
         });
       });
+      // 时间线浏览：复用道具页那套日历选择器，选中某个活动窗口后直接跳到该活动。
+      var tlBtn = $('main').querySelector('[data-event-timeline]');
+      if (tlBtn) {
+        tlBtn.addEventListener('click', function () {
+          openTimelinePicker(function (row) {
+            var key = eventKeyForTimelineRow(row, data.rows);
+            if (!key) { toast('这个活动在活动目录里没有对应条目'); return; }
+            S.eventSel = key;
+            S.branchPoint = null;
+            S.evTab = null;
+            render();
+          });
+        });
+      }
     });
+  }
+
+  // 时间线的行用的是族 + 活动号，活动目录用的是族 + 活动号拼的 key，
+  // 两边族名一致时可以直接对上；对不上就按活动号找。
+  function eventKeyForTimelineRow(row, catalogRows) {
+    if (!row) { return null; }
+    var family = row.familyKey, activityId = row.activityId;
+    var byKey = catalogRows.filter(function (r) {
+      return r.family === family && String(r.eventId) === String(activityId);
+    });
+    if (byKey.length) { return byKey[0].key; }
+    var byId = catalogRows.filter(function (r) {
+      return String(r.eventId) === String(activityId);
+    });
+    return byId.length ? byId[0].key : null;
   }
 
   function renderChapters() {

@@ -57,9 +57,9 @@ def main():
     events = catalog["events"]
 
     # ---- 目录完整性
-    # 心魔战 2036 / 2039 是两份独立数据（不在 group-battle-periods.json 里），
-    # 补进来后 181 → 183。
-    check("活动数量", len(events) == 183, str(len(events)))
+    # 181 -> 183：心魔战 2036 / 2039（各自一份独立数据）
+    # 183 -> 226：登录剧情 43 个 campaign（login-stories.json）
+    check("活动数量", len(events) == 226, str(len(events)))
     # 2036 / 2039 各带一个小节，771 → 773
     check("小节总数", catalog["counts"]["sections"] == 773, str(catalog["counts"]["sections"]))
     no_name = [e["key"] for e in events if not e.get("name")]
@@ -411,6 +411,33 @@ def main():
         check("重置后逐字节还原 " + key,
               not leftover and (not scratch.dirty or bool(cosmetic)),
               "%d 处差异 %s" % (len(leftover), leftover[:2]))
+
+    # ---- 登录剧情：进度 = userQuestAdventureList 里行的有无
+    # 游戏侧 login-stories.js:40 rows() 按 adventureId 判「看过没」，
+    # :73 register() 写 {userId, adventureId, createdAt, skipped}。
+    # 「未看」必须删行，不能把 skipped 翻成 true —— 翻 true 仍然算看过。
+    login = [e for e in events if e["family"] == "login-story"]
+    check("收录登录剧情族", len(login) == 43, "%d 个" % len(login))
+    login_keys = [e["key"] for e in login]
+    story = again.event_detail(login_keys[0])
+    check("登录剧情有 adventureMode", story.get("adventureMode") is True)
+    check("登录剧情列出各话", len(story["adventures"]) == len(login[0]["adventures"]))
+    check("每话都有标题", all(a.get("title") for a in story["adventures"]))
+    unseen = [a for a in story["adventures"] if not a["present"]]
+    check("存在未看的剧情", bool(unseen), "%d 话未看" % len(unseen))
+    target_adv = unseen[0]["adventureId"]
+    again.apply([{"op": "event.adventureSet", "key": login_keys[0],
+                  "adventureId": target_adv, "seen": True}])
+    story = again.event_detail(login_keys[0])
+    row = [a for a in story["adventures"] if a["adventureId"] == target_adv][0]
+    check("标记已看", row["present"] is True and row.get("skipped") is False)
+    again.apply([{"op": "event.adventureSet", "key": login_keys[0],
+                  "adventureId": target_adv, "seen": False}])
+    story = again.event_detail(login_keys[0])
+    row = [a for a in story["adventures"] if a["adventureId"] == target_adv][0]
+    check("标记未看是删行", row["present"] is False)
+    check("登录剧情可编辑面非空",
+          any(a["present"] or not a["present"] for a in story["adventures"]))
 
     # ---- 每个族都能打开
     for entry in events:

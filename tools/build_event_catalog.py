@@ -239,6 +239,8 @@ class Collector:
                 "adventures": row["adventures"],
                 # 心魔战的战斗规则（其他族没有这个键）
                 "battle": row.get("battle"),
+                # 登录剧情的分话标题（adventureId -> 「第 N 话」）
+                "storyTitles": row.get("storyTitles"),
             })
         out.sort(key=lambda r: (r["start"] or "9999", r["family"] or "",
                                 r["eventId"] or 0))
@@ -913,6 +915,36 @@ def collect_side_story(archive, col, meta):
             col.section(key, section_id, label=text(meta.section(section_id).get("title")))
 
 
+def collect_login_story(archive, col, meta):
+    """登录剧情：一批登录奖励活动，进度记在 userQuestAdventureList。
+
+    游戏侧见 offline/src/login-stories.js：
+      :40  rows()    读 userQuestAdventureList，按 adventureId 判「看过没」
+      :73  register 写 {userId, adventureId, createdAt, skipped}
+    数据侧见 offline/data/login-stories.json：43 个 campaign、223 条剧情。
+    每条剧情就是一个 adventureId，没有小节也没有战斗，进度面就是这些 ID。
+    """
+    data = load(archive, "offline/data/login-stories.json")
+    if not data:
+        return
+    for campaign in data.get("campaigns") or []:
+        campaign_id = as_int(campaign.get("campaignId"))
+        if not campaign_id:
+            continue
+        key = "login-story:%s" % campaign_id
+        story_ids = [text(x) for x in (campaign.get("storyIds") or []) if text(x)]
+        col.event(key, family="login-story", eventId=campaign_id,
+                  name=text(campaign.get("title")),
+                  start=norm(campaign.get("startAt")),
+                  end=norm(campaign.get("endAt")),
+                  basis="login-stories.json")
+        col.event(key, adventures=story_ids)
+        labels = {}
+        for index, story_id in enumerate(story_ids, 1):
+            labels[story_id] = "第 %d 话" % index
+        col.event(key, storyTitles=labels)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="构建活动目录")
     parser.add_argument("--source", required=True, help="1.7.4 源码 zip")
@@ -945,6 +977,7 @@ def main(argv=None):
         collect_simple_groups(archive, col, meta, "scene0", "offline/data/scene0-missions.json")
         collect_side_story(archive, col, meta)
         collect_walpurgis(archive, col, meta)
+        collect_login_story(archive, col, meta)
 
     events = col.finish()
     payload = {

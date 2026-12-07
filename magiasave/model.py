@@ -111,6 +111,10 @@ _ALLOWED_PATTERNS = [
     # 心魔战（GROUPBATTLE）的本地组记录。引擎在 profile.groupBattle / groupBattleStates
     # 两处各存一份，全部字段由游戏自己维护；编辑器只碰玩家可见的进度量，
     # 不碰 quotaDay / receipts / history —— 那两个是幂等事务凭证，改了会破坏重放。
+    # 登录剧情的进度就是 userQuestAdventureList 的行（在=看过，不在=没看过），
+    # 所以这一族需要整表可写。行形状固定 {userId, adventureId, createdAt, skipped}，
+    # 只由 _op_event_adventureSet 写入。
+    r"^state\.userQuestAdventureList$",
     r"^groupBattle(\.(eventId|dailyDamage))?$",
     r"^groupBattle\.member\.(grade|totalGp|totalDamage|lastDamage|maxDamage|maxDailyDamage"
     r"|maxEmblem|remainBattleCount|takeOverMp|takeOverChargeCount|totalBattleCount"
@@ -124,7 +128,7 @@ _ALLOWED_RE = [re.compile(pattern) for pattern in _ALLOWED_PATTERNS]
 
 # 默认只读（完全不被任何操作触达）的集合，用于界面明示
 READONLY_COLLECTIONS = (
-    "userQuestAdventureList", "userQuestBattleResultList",
+    "userQuestBattleResultList",
 "userPieceSetList", "userPieceStorageList",
     "userPieceArchiveList", "userPieceCollectionList",
     "userTitleList", "userDoppelChallengeList",
@@ -4722,6 +4726,15 @@ class Editor:
             })
         loose = [row for row in quest_rows
                  if not row.get("group") or all(g["label"] != row.get("group") for g in groups)]
+        # 登录剧情的分话标题：adventureId -> 「第 N 话」
+        titles = entry.get("storyTitles") or {}
+        adventure_rows = []
+        for index, aid in enumerate(entry.get("adventures") or [], 1):
+            row = adventure_row(aid)
+            row["title"] = titles.get(aid) or ("第 %d 话" % index)
+            row["index"] = index
+            adventure_rows.append(row)
+
         payload = {
             "key": entry.get("key"), "family": entry.get("family"),
             "eventId": entry.get("eventId"), "name": entry.get("name"),
@@ -4732,7 +4745,8 @@ class Editor:
             "sections": section_rows,
             "quests": quest_rows,
             "challenges": challenge_rows,
-            "adventures": [adventure_row(aid) for aid in entry.get("adventures") or []],
+            "adventures": adventure_rows,
+            "adventureMode": entry.get("family") in ("login-story",),
         }
         # 心魔战：组记录（membership）单独一块，字段由引擎维护
         if entry.get("family") == "group-battle" and entry.get("battle"):
@@ -5299,6 +5313,52 @@ class Editor:
         if not touched:
             raise ValidationError("没有要修改的竞技场字段", code="empty_ops")
         return {"changed": touched}
+
+    def _op_event_adventureSet(self, profile, op, _force, extra):
+        """登录剧情：标记某一话为已看 / 未看。
+
+        游戏侧（offline/src/login-stories.js:73 register）只做一件事：
+        userQuestAdventureList 里有这一行就算看过，没行就是没看过。
+        行形状 {userId, adventureId, createdAt, skipped}：
+          skipped=false 正常看过，true 是玩家点了跳过。
+        「未看」= 删行，不是把 skipped 翻成 true——翻 true 仍然算看过。
+        """
+        key = op.get("key")
+        entry = self._event_entry(key)
+        if entry is None:
+            raise ValidationError("没有活动 %s" % key, code="path_missing")
+        adventure_id = str(op.get("adventureId") or "").strip()
+        if not adventure_id:
+            raise ValidationError("缺少 adventureId", code="invalid_argument")
+        known = {str(x) for x in entry.get("adventures") or []}
+        if known and adventure_id not in known:
+            raise ValidationError("%s 里没有剧情 %s" % (key, adventure_id),
+                                  code="invalid_value")
+        seen = bool(op.get("seen"))
+        state = profile["state"]
+        uid = (state.get("gameUser") or {}).get("userId")
+        rows = state.setdefault("userQuestAdventureList", [])
+        matches = [r for r in rows if str(r.get("adventureId")) == adventure_id]
+        if len(matches) > 1:
+            raise ValidationError("剧情 %s 有重复记录" % adventure_id,
+                                  code="duplicate_row")
+        if seen:
+            if matches:
+                row = matches[0]
+                if row.get("skipped") is True:
+                    row["skipped"] = False
+                    extra.add("state.userQuestAdventureList")
+                    return {"adventureId": adventure_id, "seen": True, "changed": True}
+                return {"adventureId": adventure_id, "seen": True, "changed": False}
+            rows.append({"userId": uid, "adventureId": adventure_id,
+                         "createdAt": self.stamp(), "skipped": False})
+            extra.add("state.userQuestAdventureList")
+            return {"adventureId": adventure_id, "seen": True, "changed": True}
+        if not matches:
+            return {"adventureId": adventure_id, "seen": False, "changed": False}
+        rows.remove(matches[0])
+        extra.add("state.userQuestAdventureList")
+        return {"adventureId": adventure_id, "seen": False, "changed": True}
 
     # ------------------------------------------------------------ 心魔战（GROUPBATTLE）
 
