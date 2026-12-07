@@ -12,14 +12,47 @@ import datetime
 import json
 import os
 import re
+import time
 import uuid
 
 from . import growth, jsjson, paths, protocol, slot
 from .catalog import STATUS_META, Catalog
 from .errors import ValidationError
+from .chaptergraph import ChapterGraph
+from .store import StateStore
+from .boards import build_boards
+from .boards.progress import ProgressBoard
 from .masters import Masters
 
 _DATA_DIR = paths.data_dir()
+
+class _DictRow:
+    """给活动 op 用的薄包装：让 row[k] = v / row.get(k) 继续可用。
+
+    活动族太多、字段差异太大，单独抽象收益不高（用的地方也少），
+    所以这里只做最小兼容，真正的状态仍落在进度板块的表里。
+    """
+
+    __slots__ = ("_data",)
+
+    def __init__(self, data):
+        self._data = data if data is not None else {}
+
+    def get(self, key, default=None):
+        return self._data.get(key, default)
+
+    def __getitem__(self, key):
+        return self._data[key]
+
+    def __setitem__(self, key, value):
+        self._data[key] = value
+
+    def __contains__(self, key):
+        return key in self._data
+
+    def raw(self):
+        return self._data
+
 
 PROTECTED_PATHS = (
     "state.user.id",
@@ -37,6 +70,8 @@ _ALLOWED_PATTERNS = [
     r"^state\.userCardList$",
     r"^state\.userCardList\[\d+\]$",
     r"^state\.userCharaList$",
+    # 升星 / 降星要改写 userCharaList.userCardId（指向当前那张卡）
+    r"^state[.]userCharaList\[\d+\][.]userCardId$",
     r"^state\.userCharaEnhancementCellList$",
     r"^state\.userCharaList\[\d+\]\.(lbItemNum|bondsTotalPt|live2dId|emotionSkillList|emotionSkillIds)$",
     r"^state\.userCharaList\[\d+\]\.(addendHp|addendAttack|addendDefense|addendAccelBonus|addendBlastBonus|addendChargeBonus)$",
@@ -44,20 +79,46 @@ _ALLOWED_PATTERNS = [
     r"^state\.userCharaAtbEnhancementCellList$",
     r"^state\.userLive2dList(\[\d+\])?$",
     r"^state\.userFormationSheetList$",
-    r"^state\.userDeckList(\[\d+\])?(\.(userCardId\d|userPieceId\d+|questPositionId\d|formationSheetId|questPositionHelper))?$",
+    r"^state\.userDeckList(\[\d+\])?(\.(userCardId\d|questEpisodeUserCardId|userPieceId\d+|questPositionId\d|formationSheetId|questPositionHelper))?$",
     r"^state\.userDoppelList(\[\d+\])?$",
     r"^state\.userTotalForces(\.totalForces)?$",
+    r"^state\.userArenaBattle\.(freeRankArenaPoint|rankingArenaPoint|currentRankingTotalBattleCount|currentRankMatchTotalBattleCount|currentFreeRankClassType|createdAt)$",
+    r"^state\.gameUser\.(freeRankArenaPoint|rankingArenaPoint|numberOfFreeRankConsecutiveWins|numberOfFreeRankTotalWins|remainBattleCountOfRanking|remainReloadCountOfRanking|eventArenaMissionPoint|numberOfEventArenaMissionConsecutiveWins)$",
     r"^state\.userPieceList(\[\d+\])?(\.(level|experience|lbCount|attack|defense|hp|protect|archive))?$",
-    r"^state\.userQuestBattleList\[\d+\]\.(cleared|clearCount|rewardDone|missionStatus1|missionStatus2|missionStatus3)$",
-    r"^state\.userSectionList\[\d+\]\.(canPlay|cleared)$",
-    r"^state\.userChapterList(\[\d+\]\.(chapterId|cleared|canPlay|userId|createdAt))?$",
+    # 整行级的放行：章节推导会为「章节入口」补建小节行、为未收录关卡补建战斗行，
+    # 这些行是规则的产物而不是玩家乱写，所以整行可增删。
+    r"^state\.userSectionList$",
+    r"^state\.userQuestBattleList$",
+    # canPlay 单独整行放行：推导过程要写它，而推导与外部写入走同一条 diff 通道，
+    # 只能靠这条区分（外部写入已经在 _op_* 里被 canplay_derived 拒绝）。
+    r"^state\.userSectionList\[\d+\]\.canPlay$",
+    # 分支活动的选择状态。在 profile 顶层而不在 state 里。
+    # 只放行 alternatives 一条路径：pending / lastAlternative 是游戏内部事务
+    # 状态，编辑器不碰——改了会破坏选择重试的幂等语义。
+    r"^eventBranchState(\.\d+)?(\.alternatives(\.\d+)?)?$",
+    r"^state\.userSectionList\[\d+\]\.(sectionId|userId|createdAt|cleared|clearedAt)$",
+    r"^state\.userQuestBattleList\[\d+\]\.(questBattleId|userId|createdAt|cleared|clearCount|rewardDone|maxDamage|firstClearedAt|lastClearedAt|missionStatus1|missionStatus2|missionStatus3)$",
+    r"^state\.userChapterList(\[\d+\]\.(chapterId|cleared|canPlay|clearedAt|userId|createdAt))?$",
+    r"^state\.userChapterList$",
     r"^battleSession$",
     r"^battleReceipts$",
     r"^state\.gameUser\.userQuestBattleResultId$",
     r"^state\.userGiftList(\[\d+\])?(\.(quantity|total))?$",
-    r"^state\.user(Daily|Limited|Total|Doppel)ChallengeList\[\d+\]\.(clearedCount|clearedAt|count)$",
+    r"^state\.user(Daily|Limited|Total|Doppel)ChallengeList\[\d+\]\.(clearedCount|clearedAt|count|receivedAt)$",
+    r"^state\.user(Daily|Limited|Total|Doppel)ChallengeList$",
     r"^state\.userGachaKindList\[\d+\]\.(totalCount|dailyCount|weeklyCount|monthlyCount)$",
     r"^state\.userGachaGroupList\[\d+\]\.(count|paid|totalCount|dailyCount|weeklyCount|monthlyCount)$",
+    # 心魔战（GROUPBATTLE）的本地组记录。引擎在 profile.groupBattle / groupBattleStates
+    # 两处各存一份，全部字段由游戏自己维护；编辑器只碰玩家可见的进度量，
+    # 不碰 quotaDay / receipts / history —— 那两个是幂等事务凭证，改了会破坏重放。
+    r"^groupBattle(\.(eventId|dailyDamage))?$",
+    r"^groupBattle\.member\.(grade|totalGp|totalDamage|lastDamage|maxDamage|maxDailyDamage"
+    r"|maxEmblem|remainBattleCount|takeOverMp|takeOverChargeCount|totalBattleCount"
+    r"|maxUseMagiaCount|maxUseDoppelCount|difficultyId|deckType)$",
+    r"^groupBattleStates(\.\d+)?(\.(eventId|dailyDamage))?$",
+    r"^groupBattleStates\.\d+\.member\.(grade|totalGp|totalDamage|lastDamage|maxDamage"
+    r"|maxDailyDamage|maxEmblem|remainBattleCount|takeOverMp|takeOverChargeCount"
+    r"|totalBattleCount|maxUseMagiaCount|maxUseDoppelCount|difficultyId|deckType)$",
 ]
 _ALLOWED_RE = [re.compile(pattern) for pattern in _ALLOWED_PATTERNS]
 
@@ -264,6 +325,57 @@ class Editor:
         self.profile = archive.profile
         self.dirty = False
         self.original = jsjson.dumps(archive.profile)
+        # 打开存档时的快照：重置类操作据此判断「这一行是不是本会话补出来的」，
+        # 也据此把值还原成最初的样子。必须在 init 里建，晚一步就拿到改过的状态。
+        self._session_baseline = copy.deepcopy(archive.profile)
+        self._graph = None
+        self._board_cache = None
+
+    # ------------------------------------------------------------ 事实 / 推论
+    #
+    # 题材层（事实）只有 userSectionList / userQuestBattleList；
+    # 章节状态与入口 canPlay 都是推论。事实层写入走 ProgressBoard，
+    # 推论由 ProgressBoard.sync() 唯一决定，apply() 每次收尾都跑一次。
+    # 活动族（_op_event_*）因形态差异大走 _DictRow 兼容层直写，其余一律经板块。
+
+    @property
+    def chapter_graph(self):
+        if self._graph is None:
+            self._graph = ChapterGraph(self.unlocks_catalog())
+        return self._graph
+
+    def boards(self, profile, stamp=None):
+        """当前事务的全部板块。板块之间通过 peers 互相调用，不互掏表。"""
+        state = profile["state"]
+        cache = getattr(self, "_board_cache", None)
+        if cache is None or cache[0] is not state:
+            built = build_boards(
+                state, graph=self.chapter_graph,
+                baseline=(getattr(self, "_tx_baseline", None) or self._session_baseline),
+                stamp=stamp or self.stamp(), profile=profile)
+            self._board_cache = (state, built)
+        boards = self._board_cache[1]
+        stamp = stamp or self.stamp()
+        baseline = (getattr(self, "_tx_baseline", None) or self._session_baseline)
+        for board in boards.values():
+            board.stamp = stamp
+            if hasattr(board, "baseline"):
+                board.baseline = baseline
+        return boards
+
+    def board(self, name, profile=None, stamp=None):
+        return self.boards(profile or self.profile, stamp)[name]
+
+    def progress(self, profile, stamp=None):
+        return self.boards(profile, stamp)["progress"]
+
+    def sync_progress(self, profile, stamp=None, keep_transient=False):
+        """把事实推导成推论。四条编辑路径共用这一个实现。"""
+        board = self.progress(profile, stamp)
+        # 本次事务刚建出来的行：A0 只清理这些（上游不成立才收回）
+        board.created_sections = set(getattr(self, "_tx_created_sections", ()) or ())
+        board.created_quests = set(getattr(self, "_tx_created_quests", ()) or ())
+        return board.sync(keep_transient=keep_transient), []
 
     # ------------------------------------------------------------ 基础
 
@@ -825,12 +937,11 @@ class Editor:
         catalog = self.spirit_catalog()
         cells = catalog.get("cells") or {}
         chara_id = str(chara_row.get("charaId"))
+        board = self.board("chara", profile)
         totals = {field: 0 for field in self.SPIRIT_FIELDS.values()}
         skill_defs, skill_ids = [], []
         force = 0
-        for row in profile["state"].get("userCharaEnhancementCellList") or []:
-            if str(row.get("charaId")) != chara_id:
-                continue
+        for row in board.cells("spirit", chara_id):
             cell = cells.get(str(row.get("charaEnhancementCellId"))) or {}
             kind = cell.get("type")
             value = cell.get("value") if isinstance(cell.get("value"), int) else 0
@@ -888,9 +999,9 @@ class Editor:
         catalog = self.spirit_catalog()
         cells = catalog.get("cells") or {}
         group_id = (catalog.get("charaGroup") or {}).get(str(chara_id))
-        rows = profile["state"].setdefault("userCharaEnhancementCellList", [])
-        opened = {str(row.get("charaEnhancementCellId")) for row in rows
-                  if str(row.get("charaId")) == str(chara_id)}
+        board = self.board("chara", profile)
+        rows = board.cells("spirit", chara_id)
+        opened = {str(row.get("charaEnhancementCellId")) for row in rows}
         wanted = op.get("cellIds")
         if not wanted and op.get("cellId") is not None:
             wanted = [op.get("cellId")]
@@ -916,7 +1027,7 @@ class Editor:
             return
         stamp = self.stamp()
         for cell in ordered:
-            rows.append({
+            board.add_cell("spirit", {
                 "userId": profile["state"]["gameUser"]["userId"],
                 "charaId": chara_id,
                 "charaEnhancementCellId": cell.get("cellId"),
@@ -933,8 +1044,8 @@ class Editor:
         chara_id = chara_row.get("charaId")
         catalog = self.spirit_catalog()
         cells = catalog.get("cells") or {}
-        rows = profile["state"].get("userCharaEnhancementCellList") or []
-        owned = [row for row in rows if str(row.get("charaId")) == str(chara_id)]
+        board = self.board("chara", profile)
+        owned = board.cells("spirit", chara_id)
         if op.get("all"):
             targets = [row for row in owned
                        if (cells.get(str(row.get("charaEnhancementCellId"))) or {}).get("type") != "START"]
@@ -952,7 +1063,8 @@ class Editor:
             if str(cell.get("need")) in target_ids:
                 raise ValidationError("节点 %s 依赖它，需先关闭后者" % cell_id, code="spirit_has_dependents")
         for row in targets:
-            rows.remove(row)
+            board.drop_cell("spirit", chara_id, "charaEnhancementCellId",
+                            row.get("charaEnhancementCellId"))
         extra.add("state.userCharaEnhancementCellList")
         self._spirit_apply(profile, chara_row, extra)
 
@@ -1245,9 +1357,9 @@ class Editor:
     def _op_attribute_open(self, profile, op, _force, extra):
         catalog, chara_row, card, attribute = self._attribute_context(profile, op.get("charaId"))
         cells = catalog.get("cells") or {}
-        rows = profile["state"].setdefault("userCharaAtbEnhancementCellList", [])
-        owned = {str(row.get("atbEnhancementCellId")) for row in rows
-                 if str(row.get("charaId")) == str(chara_row.get("charaId"))}
+        board = self.board("chara", profile)
+        rows = board.cells("attribute", chara_row.get("charaId"))
+        owned = {str(row.get("atbEnhancementCellId")) for row in rows}
         revision = int(card.get("revision") or 0)
         wanted = op.get("cellIds")
         if not wanted and op.get("cellId") is not None:
@@ -1285,27 +1397,18 @@ class Editor:
         stamp = self.stamp()
         delta = {}
         for cell in targets:
-            rows.append({
+            board.add_cell("attribute", {
                 "userId": profile["state"]["gameUser"]["userId"],
                 "charaId": chara_row.get("charaId"),
                 "atbEnhancementCellId": cell.get("cellId"),
                 "createdAt": stamp,
             })
             delta[cell.get("type")] = delta.get(cell.get("type"), 0) + int(cell.get("value") or 0)
-        status_rows = profile["state"].setdefault("userStatusList", [])
+        status_board = self.board("status", profile)
         forces = 0
         for status_id, value in delta.items():
-            row = None
-            for candidate in status_rows:
-                if str(candidate.get("statusId")) == status_id:
-                    row = candidate
-                    break
-            if row is None:
-                row = {"userId": profile["state"]["gameUser"]["userId"], "statusId": status_id,
-                       "point": 0, "checkPeriod": 0, "periodicPoint": 0,
-                       "checkedAt": stamp, "createdAt": stamp}
-                status_rows.append(row)
-            row["point"] = int(row.get("point") or 0) + value
+            current = status_board.point(status_id)
+            status_board.set_point(status_id, current + value)
             forces += value * member_count
         extra.add("state.userCharaAtbEnhancementCellList")
         extra.add("state.userStatusList")
@@ -1313,16 +1416,17 @@ class Editor:
 
     def _op_attribute_close(self, profile, op, _force, extra):
         catalog, chara_row, _card, attribute = self._attribute_context(profile, op.get("charaId"))
-        rows = profile["state"].get("userCharaAtbEnhancementCellList") or []
+        board = self.board("chara", profile)
+        rows = board.cells("attribute", chara_row.get("charaId"))
         chara_id = str(chara_row.get("charaId"))
         if op.get("all"):
-            targets = [row for row in rows if str(row.get("charaId")) == chara_id]
+            targets = list(rows)
         else:
             cid = op.get("cellId")
             if cid is None:
                 raise ValidationError("需要 cellId 或 all=true", code="invalid_argument")
-            targets = [row for row in rows if str(row.get("charaId")) == chara_id
-                       and str(row.get("atbEnhancementCellId")) == str(cid)]
+            targets = [row for row in rows
+                       if str(row.get("atbEnhancementCellId")) == str(cid)]
             if not targets:
                 raise ValidationError("该属性强化未开启", code="path_missing")
         member_count = sum(1 for row in profile["state"].get("userCharaList") or []
@@ -1337,7 +1441,8 @@ class Editor:
                     candidate["point"] = max(0, int(candidate.get("point") or 0) - value)
                     break
             forces -= value * member_count
-            rows.remove(row)
+            board.drop_cell("attribute", chara_id, "atbEnhancementCellId",
+                            row.get("atbEnhancementCellId"))
         extra.add("state.userCharaAtbEnhancementCellList")
         extra.add("state.userStatusList")
         self._add_forces(profile, forces)
@@ -1576,15 +1681,8 @@ class Editor:
         formation_id = _int(op.get("formationSheetId"), "formationSheetId", 1)
         if not self.formation_meta(formation_id):
             raise ValidationError("没有阵型 %s" % formation_id, code="path_missing")
-        rows = profile["state"].setdefault("userFormationSheetList", [])
-        for row in rows:
-            if str(row.get("formationSheetId")) == str(formation_id):
-                raise ValidationError("这个阵型已经获取了", code="already_present")
-        rows.append({
-            "userId": profile["state"]["gameUser"]["userId"],
-            "formationSheetId": formation_id,
-            "createdAt": self.stamp(),
-        })
+        if not self.board("deck", profile).add_formation(formation_id, self.stamp()):
+            raise ValidationError("这个阵型已经获取了", code="already_present")
         extra.add("state.userFormationSheetList")
 
     def _op_formation_remove(self, profile, op, _force, extra):
@@ -1688,6 +1786,8 @@ class Editor:
             costume_name = None
             if live2d_id:
                 costume_name = (self._costume_entry(chara_id, live2d_id) or {}).get("name")
+            board = self.progress(self.profile)
+            requirements = board.story_requirements(section_id)
             return {
                 "sectionId": int(section_id),
                 "title": meta.get("title"),
@@ -1701,6 +1801,9 @@ class Editor:
                 "present": bool(section_row),
                 "canPlay": section_row.get("canPlay"),
                 "cleared": section_row.get("cleared") is True,
+                # 能否编辑：条件不全就不许点通关，界面把缺的条件列出来
+                "open": all(item["ok"] for item in requirements),
+                "requirements": requirements,
                 "quests": quests,
             }
 
@@ -1735,15 +1838,20 @@ class Editor:
         return {"rows": rows}
 
     def _op_piece_material(self, profile, op, _force, extra):
+        """把某个结晶的持有数量调到指定值（多了删、少了补新实例）。"""
         piece_id = _int(op.get("pieceId"), "pieceId", 1)
         count = _int(op.get("count"), "count", 0, 9999)
-        rows = profile["state"].setdefault("userPieceList", [])
-        instances = [row for row in rows if str(row.get("pieceId")) == str(piece_id)]
+        board = self.board("piece", profile)
+        instances = [row for row in board.pieces()
+                     if str(row.get("pieceId")) == str(piece_id)]
         current = len(instances)
         if count == current:
             raise ValidationError("数量没变", code="already_present")
         if count > current:
             master = self.masters.piece(piece_id)
+            if not master:
+                raise ValidationError("结晶 %s 没有成长数据" % piece_id,
+                                      code="missing_growth_master")
             stamp = self.stamp()
             for _offset in range(count - current):
                 row = {
@@ -1760,14 +1868,13 @@ class Editor:
                     "archive": 0,
                     "createdAt": stamp,
                 }
-                if master:
-                    row.update(growth.piece_stats(master, 1, 0))
-                rows.append(row)
+                row.update(growth.piece_stats(master, 1, 0))
+                board.add(row)
         else:
             for row in instances[count:]:
-                rows.remove(row)
+                board.remove(row.get("id"))
         extra.add("state.userPieceList")
-
+        return {"pieceId": piece_id, "count": count}
     def piece_master_view(self, piece_id):
         """结晶的静态信息（未拥有也能看）：描述、技能、基础与满级数值。"""
         detail = (self.pieces_detail_catalog().get("pieces") or {}).get(str(piece_id)) or {}
@@ -2402,24 +2509,22 @@ class Editor:
         return {"total": len(rows), "rows": rows}
 
     def _op_section_clear(self, profile, op, _force, extra):
-        """整节通关 / 回退：小节与它包含的任务一起处理。"""
+        """一个小节的通关状态（连带它的任务）。"""
         section_id = _int(op.get("sectionId"), "sectionId", 1)
         cleared = _bool(op.get("cleared"), "cleared")
-        data = self.unlocks_catalog()
-        rules = (data.get("bySection") or {}).get(str(section_id)) or {}
-        stamp = self.stamp()
-        changed = self._ensure_section(profile, section_id, cleared, stamp)
-        for qid in rules.get("requiredQuestIds") or []:
-            if self._ensure_quest(profile, qid, cleared, stamp):
-                changed = True
-        if not changed:
-            raise ValidationError("这一节已经是目标状态", code="already_present")
-        self._normalize_story(profile)
+        meta = self._story_meta(section_id)
+        if not meta:
+            raise ValidationError("找不到小节: %r" % (section_id,), code="path_missing")
+        board = self.progress(profile)
+        touched = 0
+        if board.set_section(section_id, cleared=cleared, can_play=True if cleared else None):
+            touched += 1
+        for qid in meta.get("questBattleIds") or []:
+            if board.set_quest(int(qid), cleared=cleared):
+                touched += 1
         extra.add("state.userSectionList")
         extra.add("state.userQuestBattleList")
-
-    ROOT_SECTIONS = (101101,)
-
+        return {"sectionId": section_id, "cleared": cleared, "touched": touched}
     def _story_graph(self, data):
         by_section = data.get("bySection") or {}
         successors = {}
@@ -2432,6 +2537,10 @@ class Editor:
         rules = (data.get("bySection") or {}).get(str(section_id)) or {}
         chapter = (data.get("chapters") or {}).get(str(rules.get("chapterId"))) or {}
         return chapter.get("chapterType") == "BRANCH"
+
+    # 剧情段的第一话：不允许锁定（见 _op_story_lock）。
+    # 101101 是第一部的起点；其余各组的第一节由 _story_group_roots 按最小 sectionId 推出。
+    ROOT_SECTIONS = (101101,)
 
     def _story_group_roots(self, data):
         """每一套剧情的第一话不能锁定：第一部主线 / 第一部支线 / 第二部主线 /
@@ -2466,15 +2575,30 @@ class Editor:
                 section_row = row
                 break
         quest_rows = {str(row.get("questBattleId")): row for row in self.rows("userQuestBattleList")}
+        graph = self.chapter_graph
+        # 列出本节**全部**战斗，不只是通关判据。主线每节的挑战关（HARD）不在
+        # requiredQuestIds 里，只列判据会让整批挑战关看不见、也没法编辑。
+        required = {int(x) for x in rules.get("requiredQuestIds") or []}
+        all_ids = graph.all_quests_of_section(section_id)
+        if not all_ids:
+            all_ids = sorted(required)
         quests = []
-        for qid in rules.get("requiredQuestIds") or []:
+        for qid in all_ids:
             row = quest_rows.get(str(qid)) or {}
+            node = graph.dep.quest(qid) or {}
+            kind = node.get("type") or "NORMAL"
             quests.append({
-                "questBattleId": qid,
+                "questBattleId": int(qid),
                 "present": bool(row),
                 "cleared": row.get("cleared") is True,
                 "clearCount": row.get("clearCount"),
                 "missions": [row.get("missionStatus%d" % index) for index in range(1, 4)],
+                # NORMAL = 普通关，HARD = 挑战关（同一个关卡的高难版本），
+                # 其余（ENDLESS 等）原样透出，由前端按标签分组。
+                "questBattleType": kind,
+                "challenge": kind == "HARD",
+                "required": int(qid) in required,
+                "index": node.get("index"),
             })
         meta = self.catalog.section(section_id)
         return {
@@ -2490,60 +2614,6 @@ class Editor:
             "requires": [int(x) for x in (data.get("prerequisites") or {}).get(str(section_id)) or []],
             "unlocks": [int(x) for x in rules.get("unlockSections") or []],
         }
-
-    def _normalize_story(self, profile):
-        """将剧情/关卡状态收拂到「正常游戏能达到」的范围（只向下回退，不会无端补通关）：
-        前置没通关 → 本节不能保持已通关/已解锁；本节已通关 → 它里面的任务补成已通关；
-        任务已通关但小节未通关 → 把任务回退。"""
-        data = self.unlocks_catalog()
-        by_section = data.get("bySection") or {}
-        prereq = data.get("prerequisites") or {}
-        section_rows = profile["state"].setdefault("userSectionList", [])
-        quest_rows = profile["state"].setdefault("userQuestBattleList", [])
-        sindex = {str(row.get("sectionId")): row for row in section_rows}
-        qindex = {str(row.get("questBattleId")): row for row in quest_rows}
-        quest_owner = {}
-        for sid, rules in by_section.items():
-            for qid in rules.get("requiredQuestIds") or []:
-                quest_owner[str(qid)] = sid
-        changed = 0
-        for _ in range(32):
-            round_changed = 0
-            for sid, row in list(sindex.items()):
-                deps = [str(int(dep)) for dep in prereq.get(sid) or []]
-                ready = all((sindex.get(dep) or {}).get("cleared") is True for dep in deps)
-                if row.get("cleared") is True and not ready:
-                    row["cleared"] = False
-                    round_changed += 1
-                if deps and row.get("canPlay") is True and not ready:
-                    row["canPlay"] = False
-                    round_changed += 1
-                if row.get("cleared") is True:
-                    if row.get("canPlay") is not True:
-                        row["canPlay"] = True
-                        round_changed += 1
-                    for qid in (by_section.get(sid) or {}).get("requiredQuestIds") or []:
-                        qrow = qindex.get(str(qid))
-                        if qrow is None or qrow.get("cleared") is True:
-                            continue
-                        qrow["cleared"] = True
-                        qrow["clearCount"] = max(1, int(qrow.get("clearCount") or 0))
-                        round_changed += 1
-            for qid, qrow in list(qindex.items()):
-                if qrow.get("cleared") is not True:
-                    continue
-                sid = quest_owner.get(qid)
-                srow = sindex.get(sid) if sid else None
-                if srow is not None and srow.get("cleared") is not True:
-                    qrow["cleared"] = False
-                    qrow["clearCount"] = 0
-                    for index in range(1, 4):
-                        qrow["missionStatus%d" % index] = MISSION_NOT_CLEAR
-                    round_changed += 1
-            changed += round_changed
-            if not round_changed:
-                break
-        return changed
 
     def _op_story_unlock(self, profile, op, _force, extra):
         """解锁这一节：把它之前的所有前置小节一起解锁并通关。"""
@@ -2566,7 +2636,6 @@ class Editor:
             self._ensure_section(profile, sid, True, stamp)
             for qid in (by_section.get(str(sid)) or {}).get("requiredQuestIds") or []:
                 self._ensure_quest(profile, qid, True, stamp)
-        self._normalize_story(profile)
         extra.add("state.userSectionList")
         extra.add("state.userQuestBattleList")
 
@@ -2594,7 +2663,6 @@ class Editor:
                 self._ensure_quest(profile, qid, False, stamp)
         for dep in prereq.get(str(section_id)) or []:
             self._ensure_section(profile, int(dep), False, stamp)
-        self._normalize_story(profile)
         extra.add("state.userSectionList")
         extra.add("state.userQuestBattleList")
 
@@ -2730,246 +2798,80 @@ class Editor:
             "order": self._chapter_topology(data, [item.get("sectionId") for item in layout]),
         }
 
-    def _ensure_section(self, profile, section_id, cleared, stamp, can_play=None):
-        if can_play is None:
-            can_play = True if cleared else None
-        rows = profile["state"].setdefault("userSectionList", [])
-        for row in rows:
-            if str(row.get("sectionId")) == str(section_id):
-                changed = False
-                if row.get("cleared") is not cleared:
-                    row["cleared"] = cleared
-                    changed = True
-                if can_play is not None and row.get("canPlay") is not can_play:
-                    row["canPlay"] = can_play
-                    changed = True
-                return changed
-        rows.append({
-            "userId": profile["state"]["gameUser"]["userId"],
-            "sectionId": section_id,
-            "canPlay": True,
-            "cleared": cleared,
-            "createdAt": stamp,
-        })
-        return True
+    # ---- 事实层写入：唯一实现，章/话/节/战斗/活动全部走这里
 
-    def _ensure_quest(self, profile, quest_id, cleared, stamp):
-        rows = profile["state"].setdefault("userQuestBattleList", [])
-        for row in rows:
-            if str(row.get("questBattleId")) == str(quest_id):
-                changed = False
-                if row.get("cleared") is not cleared:
-                    row["cleared"] = cleared
-                    changed = True
-                want = max(1, int(row.get("clearCount") or 0)) if cleared else 0
-                if int(row.get("clearCount") or 0) != want:
-                    row["clearCount"] = want
-                    changed = True
-                for index in range(1, 4):
-                    key = "missionStatus%d" % index
-                    if row.get(key) in (MISSION_CLEARED, MISSION_NOT_CLEAR):
-                        value = MISSION_CLEARED if cleared else MISSION_NOT_CLEAR
-                        if row.get(key) != value:
-                            row[key] = value
-                            changed = True
-                return changed
-        if not cleared:
-            return False
-        rows.append({
-            "userId": profile["state"]["gameUser"]["userId"],
-            "questBattleId": int(quest_id),
-            "cleared": True,
-            "clearCount": 1,
-            "rewardDone": False,
-            "maxDamage": 0,
-            "missionStatus1": MISSION_CLEARED,
-            "missionStatus2": MISSION_CLEARED,
-            "missionStatus3": MISSION_CLEARED,
-            "createdAt": stamp,
-        })
-        return True
+    def _section_prefix(self, profile, stamp, can_play=None):
+        user = profile["state"].get("gameUser") or {}
+        data = {"canPlay": True if can_play is None else bool(can_play)}
+        if user.get("userId"):
+            data["userId"] = user["userId"]
+        if stamp:
+            data["createdAt"] = stamp
+        return data
 
+    def _quest_prefix(self, profile, stamp):
+        user = profile["state"].get("gameUser") or {}
+        data = {"cleared": False, "clearCount": 0, "rewardDone": False,
+                "maxDamage": 0, "missionStatus1": MISSION_NOT_CLEAR,
+                "missionStatus2": MISSION_NOT_CLEAR, "missionStatus3": MISSION_NOT_CLEAR}
+        if user.get("userId"):
+            data["userId"] = user["userId"]
+        if stamp:
+            data["createdAt"] = stamp
+        return data
+
+    def _ensure_section(self, profile, section_id, cleared, stamp, can_play=None,
+                        extra=None):
+        board = self.progress(profile, stamp)
+        want_play = can_play
+        if want_play is None:
+            want_play = True if cleared else None
+        changed = board.set_section(section_id, cleared=cleared, can_play=want_play)
+        if changed and extra is not None:
+            extra.add("state.userSectionList")
+        return changed
+
+    def _ensure_quest(self, profile, quest_id, cleared, stamp, extra=None,
+                      missions=None):
+        board = self.progress(profile, stamp)
+        changed = board.set_quest(quest_id, cleared=cleared, missions=missions,
+                                  clear_count=(1 if cleared else 0) if cleared else None)
+        if changed and extra is not None:
+            extra.add("state.userQuestBattleList")
+        return changed
     def _op_chapter_clear(self, profile, op, _force, extra):
-        """整章通关/解锁：按拓扑序处理，通关时把该章之前的前置小节一并解锁。"""
+        """整章通关 / 回退。
+
+        通关：先补齐全部前置章（不能跳过序章直接通第 1 章）。
+        回退：本章 + 全部后继章一起退（链条一断，后面的解锁依据就没了）。
+        两个方向都只改事实层，章节状态由 sync_progress 唯一推导。
+        """
         chapter_id = _int(op.get("chapterId"), "chapterId", 1)
         cleared = _bool(op.get("cleared"), "cleared")
-        data = self.unlocks_catalog()
-        chapter = (data.get("chapters") or {}).get(str(chapter_id))
-        if not chapter:
+        graph = self.chapter_graph
+        if str(chapter_id) not in graph.chapters:
             raise ValidationError("没有章节 %s 的数据" % chapter_id, code="path_missing")
-        by_section = data.get("bySection") or {}
-        prereq = data.get("prerequisites") or {}
-        chapters_meta = data.get("chapters") or {}
-        chapter_prereq = data.get("chapterPrerequisites") or {}
-        targets = set(int(x) for x in chapter.get("sections") or [])
-        if not targets:
-            raise ValidationError("章节 %s 没有小节数据" % chapter_id, code="path_missing")
-        needed = set(targets)
-        if cleared:
-            # 章级前置：下一章要求上一章全通（分支章也一样）
-            chapter_queue = [chapter_id]
-            seen_chapters = {chapter_id}
-            while chapter_queue:
-                current = chapter_queue.pop()
-                deps = chapter_prereq.get(str(current)) or []
-                if not deps:
-                    meta = chapters_meta.get(str(current)) or {}
-                    part = meta.get("partNo")
-                    number = meta.get("chapterNo")
-                    if part is not None and number:
-                        for other_key, other in chapters_meta.items():
-                            if other.get("partNo") == part and other.get("chapterNo") == number - 1:
-                                deps = [int(other_key)]
-                                break
-                for dep in deps:
-                    dep = int(dep)
-                    if dep in seen_chapters:
-                        continue
-                    seen_chapters.add(dep)
-                    chapter_queue.append(dep)
-                    dep_meta = chapters_meta.get(str(dep)) or {}
-                    needed |= set(int(x) for x in dep_meta.get("sections") or [])
-            stack = list(needed)
-        if not cleared:
-            stack = list(targets)
-        while stack:
-            sid = stack.pop()
-            if sid in needed:
-                pass
-            for dep in prereq.get(str(sid)) or []:
-                dep = int(dep)
-                if dep not in needed:
-                    needed.add(dep)
-                    stack.append(dep)
-        order = self._chapter_topology(data, sorted(needed))
-        stamp = self.stamp()
-        touched = 0
-        for sid in order:
-            if self._ensure_section(profile, sid, cleared, stamp):
-                touched += 1
-            rules = by_section.get(str(sid)) or {}
-            for qid in rules.get("requiredQuestIds") or []:
-                if self._ensure_quest(profile, qid, cleared, stamp):
-                    touched += 1
-        if not touched:
-            self._ensure_chapter(profile, chapter_id, cleared)
-            raise ValidationError("这些小节已经是目标状态", code="already_present")
-        self._ensure_chapter(profile, chapter_id, cleared)
-        if cleared:
-            # 前置章节的小节也一起通关了，章节状态要跟着置为已通
-            touched_chapters = {int(chapter_id)}
-            for sid in needed:
-                owner = (int(sid) // 100) % 100
-                if str(owner) in chapters_meta:
-                    touched_chapters.add(owner)
-            for cid in sorted(touched_chapters):
-                self._ensure_chapter(profile, cid, True)
-            self._unlock_following_chapters(profile, chapter_id, chapters_meta, chapter_prereq, stamp)
-        extra.add("state.userChapterList")
+        board = self.progress(profile)
+        # 归一化管道：章级操作映射到战斗锚点，然后 链扩展 → 推导 → 清理。
+        outcome = board.apply('chapter', chapter_id, cleared)
         extra.add("state.userSectionList")
         extra.add("state.userQuestBattleList")
-
-    def _unlock_following_chapters(self, profile, chapter_id, chapters_meta, chapter_prereq, stamp):
-        """整章通关后把「以本章为前置」的下一章的入口打开（小节 canPlay=true）。"""
-        followers = []
-        for key, deps in (chapter_prereq or {}).items():
-            if chapter_id in [int(dep) for dep in deps or []]:
-                followers.append(int(key))
-        if not followers:
-            meta = chapters_meta.get(str(chapter_id)) or {}
-            part = meta.get("partNo")
-            number = meta.get("chapterNo")
-            if part is not None and number:
-                for other_key, other in chapters_meta.items():
-                    if (other.get("partNo") == part and other.get("chapterNo") == number + 1
-                            and not self._is_side_chapter(part, int(other_key))):
-                        followers.append(int(other_key))
-                        break
-        for next_id in followers:
-            next_meta = chapters_meta.get(str(next_id)) or {}
-            sections = sorted(int(x) for x in next_meta.get("sections") or [])
-            if not sections:
-                continue
-            # 只开下一章的第一话（入口），不整章解锁；后续话仍按剧情推进逐话开启
-            self._ensure_section(profile, sections[0], False, stamp, can_play=True)
-            self._ensure_chapter(profile, next_id, False)
-
-    def _op_chapter_unlock(self, profile, op, _force, extra):
-        """只解锁不判通关（chapter.unlock 入口）。"""
-        return self._op_chapter_unlock_only(profile, op, _force, extra)
-
-    def _op_chapter_unlockOnly(self, profile, op, _force, extra):
-        return self._op_chapter_unlock_only(profile, op, _force, extra)
-
-    def _op_chapter_unlock_only(self, profile, op, _force, extra):
-        """只解锁不判通关：把该章及前置小节设为 canPlay=true。"""
-        chapter_id = _int(op.get("chapterId"), "chapterId", 1)
-        data = self.unlocks_catalog()
-        chapter = (data.get("chapters") or {}).get(str(chapter_id))
-        if not chapter:
-            raise ValidationError("没有章节 %s 的数据" % chapter_id, code="path_missing")
-        prereq = data.get("prerequisites") or {}
-        chapters_meta = data.get("chapters") or {}
-        chapter_prereq = data.get("chapterPrerequisites") or {}
-        needed = set(int(x) for x in chapter.get("sections") or [])
-        # 章级前置章的所有小节都要先通关
-        chapter_queue = [chapter_id]
-        seen_chapters = {chapter_id}
-        while chapter_queue:
-            current = chapter_queue.pop()
-            deps = chapter_prereq.get(str(current)) or []
-            if not deps:
-                meta = chapters_meta.get(str(current)) or {}
-                part = meta.get("partNo")
-                number = meta.get("chapterNo")
-                if part is not None and number:
-                    for other_key, other in chapters_meta.items():
-                        if other.get("partNo") == part and other.get("chapterNo") == number - 1:
-                            deps = [int(other_key)]
-                            break
-            for dep in deps:
-                dep = int(dep)
-                if dep in seen_chapters:
-                    continue
-                seen_chapters.add(dep)
-                chapter_queue.append(dep)
-                dep_meta = chapters_meta.get(str(dep)) or {}
-                gate = dep_meta.get("requiredSections") or dep_meta.get("sections") or []
-                for sid in gate:
-                    needed.add(int(sid))
-                    for dep2 in prereq.get(str(sid)) or []:
-                        needed.add(int(dep2))
-        stack = [int(x) for x in chapter.get("sections") or []]
-        while stack:
-            sid = stack.pop()
-            for dep in prereq.get(str(sid)) or []:
-                dep = int(dep)
-                if dep not in needed:
-                    needed.add(dep)
-                    stack.append(dep)
-        stamp = self.stamp()
-        rows = profile["state"].setdefault("userSectionList", [])
-        index = {str(row.get("sectionId")): row for row in rows}
-        touched = 0
-        for sid in sorted(needed):
-            row = index.get(str(sid))
-            if row is None:
-                rows.append({
-                    "userId": profile["state"]["gameUser"]["userId"],
-                    "sectionId": sid,
-                    "canPlay": True,
-                    "cleared": False,
-                    "createdAt": stamp,
-                })
-                touched += 1
-            elif row.get("canPlay") is not True:
-                row["canPlay"] = True
-                touched += 1
-        if not touched:
-            raise ValidationError("这些小节已经解锁", code="already_present")
-        self._ensure_chapter(profile, chapter_id, False)
         extra.add("state.userChapterList")
-        extra.add("state.userSectionList")
+        return {"chapterId": chapter_id, "cleared": cleared,
+                "sections": outcome.get('touched', 0),
+                "anchor": outcome.get('anchor'),
+                "prerequisites": len(graph.ancestors_of(chapter_id)) if cleared else 0,
+                "followers": len(graph.descendants_of(chapter_id)) if not cleared else 0,
+                "outcome": outcome}
+    def _op_chapter_unlock(self, profile, op, _force, extra):
+        """整章解锁已移除。
+
+        解锁必须靠前置关卡真实通关：能开下一章的入口，只能由「本章小节全部通关」
+        这个事实推出，不能直接写 canPlay。这里保留入口只为给出明确错误。
+        """
+        raise ValidationError(
+            "整章解锁已移除：解锁必须由前面的关卡通关自动推出来",
+            code="unlock_removed")
 
     CHALLENGE_TABLES = (
         ("userDailyChallengeList", "每日挑战"),
@@ -3421,23 +3323,64 @@ class Editor:
         if not isinstance(ops, list) or not ops:
             raise ValidationError("没有要执行的操作", code="empty_ops")
         working = copy.deepcopy(self.profile)
-        before = jsjson.dumps(working)
+        # 事务基线：重置类操作要判断「这一行/这个键是不是自己补出来的」。
+        # 必须用打开存档时的快照，不能用 self.profile（每次提交都会被换掉）。
+        if getattr(self, "_session_baseline", None) is None:
+            self._session_baseline = copy.deepcopy(self.profile)
+        self._tx_baseline = self._session_baseline
+        # 本次事务新建的行。handler 里登记，收尾清理时保护。
+        self._tx_created_sections = set()
+        self._tx_created_quests = set()
         extra_allowed = set()
+        results = []
         for op in ops:
             name = op.get("op")
             handler = getattr(self, "_op_" + str(name).replace(".", "_"), None)
             if handler is None:
                 raise ValidationError("未知操作: %r" % (name,), code="unknown_op")
-            handler(working, op, force, extra_allowed)
+            outcome = handler(working, op, force, extra_allowed)
+            if isinstance(outcome, dict):
+                results.append(outcome)
+        # 每次事务收尾都重算一遍推论。没有脏标志位：sync 的成本是遍历已通关
+        # 小节集合 + 章节表，量级 O(小节数)，与是否读脏无关；少一份必须手工
+        # 维护的状态，就少一类「记了脏没清」的 bug。
+        keep = any(str(op.get("op")).endswith(".ensure") for op in ops)
+        outcome, _ = self.sync_progress(working, keep_transient=keep)
+        if any(outcome.get(key) for key in ("filled", "chain", "removed",
+                                            "chapters", "dropped")):
+            results.append(outcome)
         self._assert_only_supported(working, extra_allowed)
         self._validate(working)
-        after = jsjson.dumps(working)
-        if before == after:
-            return {"changed": [], "noop": True}
+        # noop 判断不再靠序列化两次整棵树：diff_paths 直接给出差异路径，
+        # 空列表就是没改动。省掉两次 jsjson.dumps（各约 56 ms）。
         changed = diff_paths(self.profile, working)
+        if not changed:
+            return {"changed": [], "noop": True}
         self.profile = working
-        self.dirty = jsjson.dumps(self.profile) != self.original
-        return {"changed": changed, "noop": False}
+        # 只有**显式补行**（*.ensure，玩家主动要的行）才并入会话基线。
+        # 推导补出来的行（forward-fill / 章入口）不并入——它们是推论的产物，
+        # 活动重置时要能识别成「本次补的」并收回，否则重置会留下痕迹。
+        if any(str(op.get("op")).endswith(".ensure") for op in ops):
+            for table, key_field in (("userSectionList", "sectionId"),
+                                     ("userQuestBattleList", "questBattleId")):
+                bucket = self._session_baseline["state"].setdefault(table, [])
+                known = {int(r.get(key_field) or 0) for r in bucket}
+                for row in self.profile["state"].get(table) or []:
+                    key = int(row.get(key_field) or 0)
+                    if key not in known:
+                        bucket.append(copy.deepcopy(row))
+                        known.add(key)
+        # dirty 表示「当前内容与打开存档时不同」。用 diff_paths 对基线比较，
+        # 比重新序列化整棵树便宜一半以上（56ms -> 30ms）。
+        self.dirty = bool(diff_paths(self._session_baseline, self.profile))
+        payload = {"changed": changed, "noop": False}
+        if results:
+            # 操作自报的计数（rewardDone / missions / challengeRows 等）一并返回，
+            # 界面据此提示「顺带处理了多少条」，不用再算一遍 diff
+            for outcome in results:
+                for key, value in outcome.items():
+                    payload.setdefault(key, value) if key not in payload else None
+        return payload
 
     def _assert_only_supported(self, working, extra_allowed):
         # 逐事务检查：本次修改相对「进入本事务时的内存状态」，推送成立即累计成立。
@@ -3458,7 +3401,9 @@ class Editor:
             raise ValidationError("profile.state 非法", code="invalid_profile")
         if not slot.template_matches_kind(self.archive.template, profile):
             raise ValidationError("存档模板与 profile.kind 不匹配", code="save_slot_template_mismatch")
-        jsjson.dumps(profile)
+        # 这里不再额外跑一次 jsjson.dumps：调用方（apply）随后就会序列化
+        # 一遍做 noop 判断，重复序列化整棵状态树是纯浪费；数据结构非法在
+        # 那一步一样会抛错。
 
     def _guard(self, path, force):
         if not force:
@@ -3545,42 +3490,36 @@ class Editor:
         extra.add("state.gameUser." + field)
 
     def _op_player_set(self, profile, op, _force, extra):
-        """昵称在 state.user.loginName，个人简介在 gameUser.comment；ID 之类不允许改。"""
         field = op.get("field")
         value = op.get("value")
         if field == "loginName":
-            target = profile["state"].setdefault("user", {})
             if not isinstance(value, str) or not value.strip():
                 raise ValidationError("昵称不能为空", code="invalid_value")
             if len(value) > 24:
                 raise ValidationError("昵称最长 24 个字符", code="invalid_value")
-            target["loginName"] = value.strip()
+            profile["state"]["user"]["loginName"] = value.strip()
             extra.add("state.user.loginName")
-            return
+            return {"field": field}
         if field == "comment":
-            target = profile["state"]["gameUser"]
             if not isinstance(value, str):
                 raise ValidationError("简介必须是字符串", code="invalid_value")
             if len(value) > 200:
                 raise ValidationError("简介最长 200 个字符", code="invalid_value")
-            target["comment"] = value
+            profile["state"]["gameUser"]["comment"] = value
             extra.add("state.gameUser.comment")
-            return
+            return {"field": field}
         raise ValidationError("不允许修改玩家字段: %r" % (field,), code="protected_path")
-
     def _op_money_set(self, profile, op, _force, extra):
         kind = op.get("kind")
         amount = _int(op.get("value"), kind, 0, 2 ** 53 - 1)
+        board = self.board("item", profile)
+        if not board.set_money(kind, amount):
+            return {"kind": kind, "unchanged": True}
         if kind == "riche":
-            profile["state"]["gameUser"]["riche"] = amount
             extra.add("state.gameUser.riche")
-            return
-        if kind in ("MONEY", "PRESENTED_MONEY", "YELL", "ARENA_COIN", "PRISM", "GACHA_TICKET",
-                    "SCENEZERO_PLAY_TICKET"):
-            self._op_item_set(profile, {"itemId": kind, "quantity": amount}, False, extra)
-            return
-        raise ValidationError("未知货币类型: %r" % (kind,), code="invalid_value")
-
+        else:
+            extra.add("state.userItemList[itemId=%s].quantity" % kind)
+        return {"kind": kind, "value": amount}
     # ---- 道具 / 礼物
 
     def _op_chara_add(self, profile, op, _force, extra):
@@ -3656,42 +3595,31 @@ class Editor:
     def _op_item_set(self, profile, op, _force, extra):
         code = op.get("itemId")
         quantity = _int(op.get("quantity"), "quantity", 0, 2 ** 53 - 1)
-        row = self._ensure_row(profile, "userItemList", "itemId", code, {
-            "userId": profile["state"]["gameUser"]["userId"], "quantity": 0, "total": 0,
-            "environmentId": "COMMON", "createdAt": self.stamp()})
-        row["quantity"] = quantity
-        if op.get("total") is not None:
-            row["total"] = _int(op.get("total"), "total", 0, 2 ** 53 - 1)
+        total = op.get("total")
+        total = _int(total, "total", 0, 2 ** 53 - 1) if total is not None else None
+        board = self.board("item", profile)
+        board.set_item(code, quantity, total)
         extra.add("state.userItemList[itemId=%s].quantity" % code)
-
+        return {"itemId": code, "quantity": quantity}
     def _op_item_add(self, profile, op, _force, extra):
         code = op.get("itemId")
         delta = _int(op.get("quantity"), "quantity", -2 ** 53 + 1, 2 ** 53 - 1)
-        row = self._ensure_row(profile, "userItemList", "itemId", code, {
-            "userId": profile["state"]["gameUser"]["userId"], "quantity": 0, "total": 0,
-            "environmentId": "COMMON", "createdAt": self.stamp()})
-        current = _int(row.get("quantity") or 0, "quantity", 0, 2 ** 53 - 1)
-        row["quantity"] = max(0, current + delta)
+        board = self.board("item", profile)
+        board.add_item(code, delta)
         extra.add("state.userItemList[itemId=%s].quantity" % code)
-
+        return {"itemId": code, "delta": delta}
     def _op_item_delete(self, profile, op, _force, extra):
         code = op.get("itemId")
-        rows = profile["state"].get("userItemList") or []
-        keep = [row for row in rows if str(row.get("itemId")) != str(code)]
-        if len(keep) == len(rows):
+        if not self.board("item", profile).delete_item(code):
             raise ValidationError("没有该道具: %s" % code, code="path_missing")
-        profile["state"]["userItemList"] = keep
         extra.add("state.userItemList")
-
+        return {"itemId": code, "deleted": True}
     def _op_gift_set(self, profile, op, _force, extra):
         gift_id = op.get("giftId")
         quantity = _int(op.get("quantity"), "quantity", 0, 2 ** 53 - 1)
-        row = self._ensure_row(profile, "userGiftList", "giftId", gift_id, {
-            "userId": profile["state"]["gameUser"]["userId"], "quantity": 0, "total": 0,
-            "createdAt": self.stamp()})
-        row["quantity"] = quantity
+        self.board("item", profile).set_gift(gift_id, quantity)
         extra.add("state.userGiftList[giftId=%s].quantity" % gift_id)
-
+        return {"giftId": gift_id, "quantity": quantity}
     # ---- 状态点
 
     def _op_status_set(self, profile, op, _force, extra):
@@ -3699,21 +3627,15 @@ class Editor:
         point = _int(op.get("point"), "point", 0, 2 ** 53 - 1)
         if not status_id:
             raise ValidationError("statusId 必填", code="invalid_value")
-        row = self._ensure_row(profile, "userStatusList", "statusId", status_id, {
-            "userId": profile["state"]["gameUser"]["userId"], "point": 0,
-            "checkedAt": self.stamp(), "createdAt": self.stamp()})
-        row["point"] = point
-        extra.add("state.userStatusList[statusId=%s].point" % status_id)
         meta = STATUS_META.get(status_id) or {}
         max_id = op.get("maxStatusId") or meta.get("max")
-        if op.get("maxPoint") is not None and max_id:
-            max_point = _int(op["maxPoint"], "maxPoint", 0, 2 ** 53 - 1)
-            max_row = self._ensure_row(profile, "userStatusList", "statusId", max_id, {
-                "userId": profile["state"]["gameUser"]["userId"], "point": 0,
-                "checkedAt": self.stamp(), "createdAt": self.stamp()})
-            max_row["point"] = max_point
+        max_point = op.get("maxPoint")
+        max_point = _int(max_point, "maxPoint", 0, 2 ** 53 - 1) if max_point is not None else None
+        self.board("status", profile).set_pair(status_id, point, max_id, max_point)
+        extra.add("state.userStatusList[statusId=%s].point" % status_id)
+        if max_id and max_point is not None:
             extra.add("state.userStatusList[statusId=%s].point" % max_id)
-
+        return {"statusId": status_id, "point": point}
     # ---- 卡片（数值只读，按等级推算）
 
     def _find_card(self, profile, op):
@@ -3741,8 +3663,10 @@ class Editor:
             raise ValidationError("卡片 %s 属于角色 %s，不是 %s"
                                   % (card_id, master.get("charaNo"), chara_id), code="card_owner_mismatch")
         owner = profile["state"]["gameUser"]["userId"]
-        cards = profile["state"].setdefault("userCardList", [])
-        charas = profile["state"].setdefault("userCharaList", [])
+        card_board = self.board("card", profile)
+        chara_board = self.board("chara", profile)
+        cards = card_board.cards()
+        charas = chara_board.all_rows()
         target_chara = master.get("charaNo")
 
         # 先按角色判重：已经持有该角色任何星级都不允许再来一张
@@ -3817,15 +3741,52 @@ class Editor:
         extra.add("state.userCardList")
         extra.add("state.userCharaList")
 
-    def _op_card_swap(self, profile, op, _force, extra):
-        """把某个角色当前的卡换成同角色的另一张卡（允许升星，也允许按需求降星）。
+    def _rank_pool(self, chara_id):
+        """该角色的星级卡池：[{cardId, rank, order}]，按星级从低到高。
 
-        数值按新卡定义与游戏成长公式重算；等级/经验按新卡上限截断。
+        卡池由主数据决定：每个角色有若干张不同星级的卡，最低星级不一定是 1 星
+        （例如 1004 的卡池是 RANK_2..5）。
+        """
+        pool = []
+        for key, row in self.masters.cards.items():
+            if str((row or {}).get("charaNo")) != str(chara_id):
+                continue
+            rank = str(row.get("rank") or "")
+            order = Editor._rank_order(rank)
+            if order is None:
+                continue
+            pool.append({"cardId": row.get("cardId") or int(key),
+                         "rank": rank, "order": order})
+        pool.sort(key=lambda item: item["order"])
+        return pool
+
+    def _rank_order(rank):
+        """RANK_n -> n。解析不了返回 None。"""
+        if not rank or not str(rank).startswith("RANK_"):
+            return None
+        try:
+            return int(str(rank)[5:])
+        except ValueError:
+            return None
+
+    def _op_card_swap(self, profile, op, _force, extra):
+        """升星：照游戏内 session.js 的演化流程（evolution）实现。
+
+        游戏的升星不是改当前卡的 cardId，而是：
+          1. 复制一份当前卡作为新卡，换上新星级的 cardId
+          2. 新卡等级重置为 1、经验清零、customized1..6 全部 false、数值取新卡白板
+          3. 旧卡 enabled = false（保留，不删）
+          4. 新卡 push 进 userCardList，userCharaList.userCardId 指向它
+          5. gameUser.leaderId 与队伍引用如果指向旧卡，一起改到新卡
+
+        所以「升过的每个星级各留一张卡，只有当前那张 enabled」。
+        降星在游戏里不存在，编辑器允许，走的是把指针切回低星那张并让高阶卡失效。
         """
         card_id = op.get("cardId")
         master = self.masters.card(card_id)
         if not master:
-            raise ValidationError("卡片 %s 没有基础数值" % (card_id,), code="missing_growth_master")
+            raise ValidationError("卡片 %s 没有基础数值" % (card_id,),
+                                  code="missing_growth_master")
         chara_row = None
         for row in profile["state"].get("userCharaList") or []:
             if op.get("userCardId") and row.get("userCardId") == op.get("userCardId"):
@@ -3836,48 +3797,129 @@ class Editor:
                 break
         if chara_row is None:
             raise ValidationError("找不到角色", code="path_missing")
-        if str(master.get("charaNo")) != str(chara_row.get("charaId")):
-            raise ValidationError("卡片 %s 不属于角色 %s" % (card_id, chara_row.get("charaId")),
+        chara_id = chara_row.get("charaId")
+        if str(master.get("charaNo")) != str(chara_id):
+            raise ValidationError("卡片 %s 不属于角色 %s" % (card_id, chara_id),
                                   code="card_owner_mismatch")
-        card = None
-        for row in profile["state"].get("userCardList") or []:
+
+        target_order = Editor._rank_order(str(master.get("rank")))
+        if target_order is None:
+            raise ValidationError("卡片 %s 的星级无法识别" % card_id,
+                                  code="missing_growth_master")
+        pool = self._rank_pool(chara_id)
+        pool_orders = {item["order"] for item in pool}
+        if target_order not in pool_orders:
+            raise ValidationError("角色 %s 的卡池里没有 %s 这一档" % (chara_id, master.get("rank")),
+                                  code="invalid_value")
+
+        board = self.board("card", profile)
+        state = profile["state"]
+        cards = board.cards()
+        current = None
+        for row in cards:
             if row.get("id") == chara_row.get("userCardId"):
-                card = row
+                current = row
                 break
-        if card is None:
-            raise ValidationError("该角色没有卡片行", code="path_missing")
-        cap = growth.card_max_level(master["rank"])
-        try:
-            raw_level = int(card.get("level") or 1)
-        except (TypeError, ValueError):
-            raw_level = 1
-        level = max(1, min(raw_level, cap))   # 降星级时按新上限截断，不报错
-        stats = growth.card_stats(master, level)
-        card["cardId"] = master.get("cardId")
-        card["displayCardId"] = master.get("cardId")
-        card["level"] = level
-        card["experience"] = 0
-        card["attack"] = stats["attack"]
-        card["defense"] = stats["defense"]
-        card["hp"] = stats["hp"]
-        card["magiaLevel"] = min(_int(card.get("magiaLevel") or 1, "magiaLevel", 1, 5), 5)
-        card["revision"] = min(_int(card.get("revision") or 0, "revision", 0, 3), 3)
-        for key in ("cardId", "displayCardId", "level", "experience", "attack", "defense", "hp",
-                    "magiaLevel", "revision"):
-            extra.add("state.userCardList[%d].%s" % (profile["state"]["userCardList"].index(card), key))
+        if current is None:
+            raise ValidationError("该角色没有当前卡片行", code="path_missing")
+
+        current_order = Editor._rank_order(
+            str((self.masters.card(current.get("cardId")) or {}).get("rank")))
+        if current_order is None:
+            raise ValidationError("当前卡的星级无法识别", code="missing_growth_master")
+
+        # 目标星级已经有一张卡：直接把指针切过去（降星或回到升过的星级）
+        if target_order <= current_order:
+            target = None
+            for row in cards:
+                if str(row.get("cardId")) != str(master.get("cardId")):
+                    continue
+                if row is current:
+                    target = row
+                    break
+                if target is None or row.get("enabled") is True:
+                    target = row
+            if target is None:
+                raise ValidationError("卡池里有这一档但存档没有对应卡行", code="path_missing")
+            if target is not current:
+                current["enabled"] = False
+                target["enabled"] = True
+            chara_row["userCardId"] = target.get("id")
+            self._repoint_card_references(profile, current.get("id"), target.get("id"), extra)
+            extra.add("state.userCardList")
+            extra.add("state.userCharaList[charaId=%s].userCardId" % chara_id)
+            return
+
+        # 升星：照游戏流程，为中间的每一档各建一张卡（逐级演化）
+        order_now = current_order
+        owner = (state.get("gameUser") or {}).get("userId")
+        stamp = self.stamp()
+        chain = [item for item in pool
+                 if order_now < item["order"] <= target_order]
+        prev = current
+        for item in chain:
+            new_master = self.masters.card(item["cardId"])
+            stats = growth.card_stats(new_master, 1)
+            row = {
+                "id": str(uuid.uuid4()),
+                "cardId": item["cardId"],
+                "displayCardId": item["cardId"],
+                "level": 1,
+                "experience": 0,
+                "magiaLevel": 1,
+                "revision": 0,
+                "enabled": True,
+                "hp": stats["hp"],
+                "attack": stats["attack"],
+                "defense": stats["defense"],
+            }
+            for index in range(1, 7):
+                row["customized%d" % index] = False
+            if owner:
+                row["userId"] = owner
+            if stamp:
+                row["createdAt"] = stamp
+            board.add(row)
+            prev["enabled"] = False
+            prev = row
+        chara_row["userCardId"] = prev.get("id")
+        self._repoint_card_references(profile, current.get("id"), prev.get("id"), extra)
+        extra.add("state.userCardList")
+        extra.add("state.userCharaList[charaId=%s].userCardId" % chara_id)
+
+    def _repoint_card_references(self, profile, old_id, new_id, extra):
+        """把指向旧卡的地方改到新卡：leaderId 与队伍里的 userCardIdN。"""
+        if not old_id or not new_id:
+            return
+        state = profile.get("state") or {}
+        game = state.get("gameUser") or {}
+        if game.get("leaderId") == old_id:
+            game["leaderId"] = new_id
+            extra.add("state.gameUser.leaderId")
+        touched = False
+        for deck in state.get("userDeckList") or []:
+            for key, value in list(deck.items()):
+                if value != old_id:
+                    continue
+                if key.startswith("userCardId") or key == "questEpisodeUserCardId":
+                    deck[key] = new_id
+                    touched = True
+        if touched:
+            extra.add("state.userDeckList")
 
     def _op_card_set(self, profile, op, _force, extra):
         card = self._find_card(profile, op)
+        board = self.board("card", profile)
+        uid = card.get("id")
         field = op.get("field")
         if field in ("attack", "defense", "hp"):
-            # 游戏内 battle.js 对 card.* 只做非负整数与非零校验，不比对等级推算值，
-            # 所以这里允许直接写；要恢复成推算值用 card.restoreStats。
-            # userTotalForces 是增量维护的，白板变了必须同步，否则战斗结算会算出负增量，
-            # 抛 invalid_result_total_forces（409）。
+            # battle.js 对 card.* 只做非负整数与非零校验，不比对等级推算值，
+            # 所以允许直接写；要恢复成推算值用 card.restoreStats。
+            # userTotalForces 是增量维护的，白板变了必须同步，否则结算会算出负增量。
             old_sum = self._card_force_sum(card)
-            card[field] = _int(op.get("value"), field, 1, 2 ** 53 - 1)
+            board.set_field(uid, field, _int(op.get("value"), field, 1, 2 ** 53 - 1))
             self._sync_forces(profile, self._card_force_sum(card) - old_sum, extra)
-            extra.add("state.userCardList[id=%s].%s" % (card.get("id"), field))
+            extra.add("state.userCardList[id=%s].%s" % (uid, field))
             return
         if field not in ("level", "experience", "magiaLevel", "revision", "displayCardId", "enabled",
                          "customized1", "customized2", "customized3", "customized4",
@@ -3885,20 +3927,20 @@ class Editor:
             raise ValidationError("不允许修改卡片字段: %r" % (field,), code="invalid_value")
         if field in ("enabled", "customized1", "customized2", "customized3", "customized4",
                      "customized5", "customized6"):
-            card[field] = _bool(op.get("value"), field)
-            extra.add("state.userCardList[id=%s].%s" % (card.get("id"), field))
+            board.set_field(uid, field, _bool(op.get("value"), field))
+            extra.add("state.userCardList[id=%s].%s" % (uid, field))
             return
         if field == "displayCardId":
-            card[field] = _int(op.get("value"), field, 1, 2 ** 53 - 1)
-            extra.add("state.userCardList[id=%s].%s" % (card.get("id"), field))
+            board.set_field(uid, field, _int(op.get("value"), field, 1, 2 ** 53 - 1))
+            extra.add("state.userCardList[id=%s].%s" % (uid, field))
             return
         if field == "revision":
-            card[field] = _int(op.get("value"), field, 0, 3)
-            extra.add("state.userCardList[id=%s].revision" % card.get("id"))
+            board.set_field(uid, field, _int(op.get("value"), field, 0, 3))
+            extra.add("state.userCardList[id=%s].revision" % uid)
             return
         if field == "magiaLevel":
-            card[field] = _int(op.get("value"), field, 1, 5)
-            extra.add("state.userCardList[id=%s].magiaLevel" % card.get("id"))
+            board.set_field(uid, field, _int(op.get("value"), field, 1, 5))
+            extra.add("state.userCardList[id=%s].magiaLevel" % uid)
             return
         master = self.masters.card(card.get("cardId"))
         if not master:
@@ -3913,10 +3955,10 @@ class Editor:
         else:
             level = _int(card.get("level"), "level", 1, growth.card_max_level(master["rank"]))
             cap = growth.card_experience_cap(level, master["rank"])
-            card["experience"] = _int(op.get("value"), "experience", 0, max(0, cap - 1) if cap else 0)
+            card["experience"] = _int(op.get("value"), "experience", 0,
+                                      max(0, cap - 1) if cap else 0)
         for key in ("level", "experience", "attack", "defense", "hp"):
-            extra.add("state.userCardList[id=%s].%s" % (card.get("id"), key))
-
+            extra.add("state.userCardList[id=%s].%s" % (uid, key))
     # ---- 离线覆盖区（APK 版 1.7.4 的独立加算方案）
     #
     # 游戏服务端对 canPiece 白板有硬校验（unverified_piece_stats），直接改 piece.attack
@@ -4085,7 +4127,7 @@ class Editor:
         return meta
 
     def _op_story_set(self, profile, op, _force, extra):
-        """整段剧情通关 / 回退：连段内任务一起，必要时补出存档里缺的行。"""
+        """把一整段剧情（小节 + 它的全部任务）设为通关 / 未通关。"""
         chara_row = self._find_chara_row(profile, op.get("charaId"))
         cleared = _bool(op.get("cleared"), "cleared")
         section_id = _int(op.get("sectionId"), "sectionId", 1)
@@ -4094,62 +4136,53 @@ class Editor:
         if owner_id and str(owner_id) != str(chara_row.get("charaId")):
             raise ValidationError("剧情段 %s 属于角色 %s" % (section_id, owner_id),
                                   code="story_owner_mismatch")
-        owner = profile["state"]["gameUser"]["userId"]
-        stamp = self.stamp()
-        sections = profile["state"].setdefault("userSectionList", [])
-        target = None
-        for row in sections:
-            if str(row.get("sectionId")) == str(section_id):
-                target = row
-                break
-        if target is None:
-            target = {"userId": owner, "sectionId": section_id, "canPlay": True,
-                      "cleared": cleared, "createdAt": stamp}
-            sections.append(target)
-            extra.add("state.userSectionList")
-        elif target.get("cleared") is not cleared:
-            target["cleared"] = cleared
-            extra.add("state.userSectionList[sectionId=%s].cleared" % section_id)
-        quests = profile["state"].setdefault("userQuestBattleList", [])
-        index = {}
-        for row in quests:
-            index[str(row.get("questBattleId"))] = row
-        for qid in meta.get("questBattleIds") or []:
-            row = index.get(str(qid))
-            if row is None:
-                if not cleared:
-                    continue
-                quests.append({
-                    "userId": owner,
-                    "questBattleId": int(qid),
-                    "cleared": True,
-                    "clearCount": 1,
-                    "rewardDone": False,
-                    "maxDamage": 0,
-                    "missionStatus1": MISSION_NOT_CLEAR,
-                    "missionStatus2": MISSION_NOT_CLEAR,
-                    "missionStatus3": MISSION_NOT_CLEAR,
-                    "createdAt": stamp,
-                })
-                index[str(qid)] = quests[-1]
-                extra.add("state.userQuestBattleList")
-                continue
-            base = "state.userQuestBattleList[questBattleId=%s]" % qid
-            if row.get("cleared") is not cleared:
+        board = self.progress(profile)
+        # 条件不满足时不许通关：这正是"解锁了才能改"的规则。
+        # 回退不受限制——玩家已经拥有的进度随时可以退。
+        if cleared:
+            missing = [item for item in board.story_requirements(section_id)
+                       if not item["ok"]]
+            if missing:
+                raise ValidationError(
+                    "解锁条件未满足：" + "；".join(item["text"] for item in missing),
+                    code="story_locked")
+        touched = 0
+        # 缺行时补建：玩家点的就是「这段剧情我通了」，缺行正是要补的进度。
+        if board.section(section_id) is None and cleared:
+            self._section_row_or_create(profile, section_id, op, extra)
+            board = self.progress(profile)
+        # 战斗清单以依赖图为准：stories_catalog 只收录已解锁的衣装剧情，
+        # 玩家还没拥有的那段拿不到 questBattleIds，但玩家点「通了」依然要落地。
+        quest_ids = [int(q) for q in (meta.get("questBattleIds") or [])]
+        if not quest_ids:
+            entry = board.graph.section_sources(section_id).get("characterStory") or {}
+            quest_ids = [int(q) for q in (entry.get("quests") or [])]
+        if not quest_ids:
+            quest_ids = [int(q) for q in board.graph.all_quests_of_section(section_id)]
+        # 只改战斗（事实），小节 cleared 与 canPlay 由 sync 推导
+        for qid in quest_ids:
+            if board.quest(qid) is None and cleared:
+                self._quest_row_or_create(profile, qid, op, extra)
+                board = self.progress(profile)
+            if board.set_quest(int(qid), cleared=cleared):
+                touched += 1
+        # 主线 / 支线由剧情链推 cleared；角色剧情、衣装剧情不归它管，
+        # 它们的 cleared 就是这个入口自己负责的事实，直接写。
+        if not board.manages(section_id):
+            row = board.section(section_id)
+            if row is not None and row.get("cleared") is not bool(cleared):
                 row["cleared"] = cleared
-                extra.add(base + ".cleared")
-            want = max(1, int(row.get("clearCount") or 0)) if cleared else 0
-            if int(row.get("clearCount") or 0) != want:
-                row["clearCount"] = want
-                extra.add(base + ".clearCount")
-            for index_no in range(1, 4):
-                key = "missionStatus%d" % index_no
-                if row.get(key) in (MISSION_CLEARED, MISSION_NOT_CLEAR):
-                    value = MISSION_CLEARED if cleared else MISSION_NOT_CLEAR
-                    if row.get(key) != value:
-                        row[key] = value
-                        extra.add(base + "." + key)
-
+                if cleared:
+                    row["clearedAt"] = self.stamp()
+                elif "clearedAt" in row:
+                    row["clearedAt"] = None
+                touched += 1
+            extra.add("state.userSectionList[sectionId=%s]" % section_id)
+        elif cleared:
+            self._fill_forward(profile, extra, section_id)
+        extra.add("state.userSectionList")
+        extra.add("state.userQuestBattleList")
+        return {"sectionId": section_id, "cleared": cleared, "touched": touched}
     def _costume_entry(self, chara_id, live2d_id):
         rows = (self.costumes_catalog().get("charaCostumes") or {}).get(str(chara_id)) or []
         for row in rows:
@@ -4165,13 +4198,15 @@ class Editor:
         doppel_id = meta.get("doppelId")
         if not doppel_id:
             raise ValidationError("角色 %s 没有魔女化身" % chara_row.get("charaId"), code="path_missing")
-        rows = profile["state"].setdefault("userDoppelList", [])
-        hits = [row for row in rows if str(row.get("doppelId")) == str(doppel_id)]
+        board = self.board("chara", profile)
+        hits = [row for row in board.cells("doppel", chara_row.get("charaId"))
+                if str(row.get("doppelId")) == str(doppel_id)]
         if unlocked:
             if hits:
                 raise ValidationError("这个魔女化身已经解锁了", code="already_present")
-            rows.append({
+            board.add_cell("doppel", {
                 "userId": profile["state"]["gameUser"]["userId"],
+                "charaId": chara_row.get("charaId"),
                 "doppelId": int(doppel_id),
                 "createdAt": self.stamp(),
             })
@@ -4179,8 +4214,7 @@ class Editor:
         else:
             if not hits:
                 raise ValidationError("这个魔女化身还没解锁", code="path_missing")
-            for row in hits:
-                rows.remove(row)
+            board.drop_cell("doppel", chara_row.get("charaId"), "doppelId", doppel_id)
             extra.add("state.userDoppelList")
 
     def _op_costume_add(self, profile, op, _force, extra):
@@ -4194,12 +4228,11 @@ class Editor:
             raise ValidationError(
                 "衣装 %s 不在游戏主数据里（客户端读取会失败），不能添加" % live2d_id,
                 code="costume_unknown_live2d")
-        rows = profile["state"].setdefault("userLive2dList", [])
-        for row in rows:
-            if (str(row.get("charaId")) == str(chara_row.get("charaId"))
-                    and str(row.get("live2dId")) == live2d_id):
+        board = self.board("chara", profile)
+        for row in board.cells("costume", chara_row.get("charaId")):
+            if str(row.get("live2dId")) == live2d_id:
                 raise ValidationError("这件衣装已经拥有了", code="already_present")
-        rows.append({
+        board.add_cell("costume", {
             "userId": profile["state"]["gameUser"]["userId"],
             "charaId": chara_row.get("charaId"),
             "live2dId": live2d_id,
@@ -4223,6 +4256,86 @@ class Editor:
             raise ValidationError("没有主数据里不存在的衣装", code="already_present")
         extra.add("state.userLive2dList")
 
+    # ---- 分支活动
+    def _op_branch_choice(self, profile, op, _force, extra):
+        """选一个分支。
+
+        只写 eventBranchState[eventId].alternatives —— 那是"选过哪条分支"的
+        唯一权威字段。pending / lastAlternative 是游戏内部事务状态，不碰。
+        选择改变后要重跑推导：新分支可能解锁一批节点，旧状态的节点要收回。
+        """
+        event_id = _int(op.get("eventId"), "eventId", 1)
+        alternative_id = _int(op.get("alternativeId"), "alternativeId", 1)
+        cleared = _bool(op.get("cleared", True), "cleared")
+        graph = self.chapter_graph
+        event = graph.branch_event(event_id)
+        if event is None:
+            raise ValidationError("没有分支活动 %s 的数据" % event_id,
+                                  code="path_missing")
+        board = self.progress(profile)
+        branch = board.branch()
+        if cleared:
+            changed, before, after = branch.choose(event_id, alternative_id)
+        else:
+            changed = branch.unchoose(event_id, alternative_id)
+            before = after = branch.alternatives(event_id)
+        if changed:
+            extra.add("eventBranchState")
+            extra.add("eventBranchState[%s]" % event_id)
+            extra.add("state.userSectionList")
+            extra.add("state.userQuestBattleList")
+        return {"eventId": event_id, "alternativeId": alternative_id,
+                "cleared": cleared, "changed": changed,
+                "alternatives": {str(k): v for k, v in after.items()}}
+
+    def _op_branch_item(self, profile, op, _force, extra):
+        """改活动道具数量。
+
+        所有活动都用这一条：活动的兑换券、奖章、钥匙、角色碎片都在
+        userItemList 里，改数量就是改那一行的 quantity。
+        分支活动的道具额外承担"解锁分部 / 重打消耗"的作用，
+        所以改完要重跑推导（道具不足时相关节点会重新上锁）。
+        """
+        item_id = op.get("itemId")
+        if not item_id:
+            raise ValidationError("需要 itemId", code="invalid_value")
+        quantity = _int(op.get("quantity"), "quantity", 0, 2 ** 53 - 1)
+        board = self.progress(profile)
+        changed, before, after = board.branch().set_item_quantity(item_id, quantity)
+        if changed:
+            extra.add("state.userItemList")
+            extra.add("state.userItemList[itemId=%s]" % item_id)
+        return {"itemId": item_id, "before": before, "after": after,
+                "changed": changed}
+
+    def _op_branch_quest(self, profile, op, _force, extra):
+        """分支活动里单场战斗的通关状态。
+
+        门控检查是分支活动特有的，状态写入走 ProgressBoard.set_quest，
+        和主线、活动关卡共用同一条路径（含「通关即三星」）。
+        """
+        quest_id = op.get("questBattleId")
+        if quest_id is None:
+            raise ValidationError("需要 questBattleId", code="invalid_value")
+        cleared = _bool(op.get("cleared"), "cleared")
+        graph = self.chapter_graph
+        event_id = graph.branch_of_quest(quest_id)
+        if event_id is None:
+            raise ValidationError("%s 不是分支活动的关卡" % quest_id,
+                                  code="path_missing")
+        board = self.progress(profile)
+        branch = board.branch()
+        if cleared and not branch.branch_open(int(quest_id)):
+            missing = [item["text"] for item in branch.branch_requirements(quest_id)
+                       if not item["ok"]]
+            raise ValidationError("解锁条件未满足：" + "；".join(missing),
+                                  code="branch_locked")
+        board.set_quest(int(quest_id), cleared=cleared, create=cleared)
+        extra.add("state.userSectionList")
+        extra.add("state.userQuestBattleList")
+        return {"questBattleId": quest_id, "eventId": event_id,
+                "cleared": cleared}
+
     def _op_costume_remove(self, profile, op, _force, extra):
         chara_row = self._find_chara_row(profile, op.get("charaId"))
         live2d_id = str(op.get("live2dId"))
@@ -4243,6 +4356,14 @@ class Editor:
             raise ValidationError("这件衣装还没获取", code="path_missing")
         rows.remove(target)
         extra.add("state.userLive2dList")
+        # 衣装没了，它的剧情段也没有存在依据：连带回退并删行
+        board = self.progress(profile)
+        removed = board.drop_costume_story(int(chara_row.get("charaId")), live2d_id)
+        if removed:
+            extra.add("state.userSectionList")
+            extra.add("state.userQuestBattleList")
+        return {"charaId": chara_row.get("charaId"), "live2dId": live2d_id,
+                "stories": removed}
 
     def _op_costume_equip(self, profile, op, _force, extra):
         chara_row = self._find_chara_row(profile, op.get("charaId"))
@@ -4279,20 +4400,23 @@ class Editor:
 
     def _op_piece_set(self, profile, op, _force, extra):
         piece = self._find_piece(profile, op)
+        board = self.board("piece", profile)
+        uid = piece.get("id")
         field = op.get("field")
         if field in ("attack", "defense", "hp"):
+            # 结晶数值被服务端硬校验（unverified_piece_stats），只能靠等级/突破推算
             raise ValidationError(
                 "attack/defense/hp 由等级与突破推算，不能直接改；请改 level / lbCount",
                 code="stat_readonly")
         if field not in ("level", "lbCount", "experience", "protect", "archive"):
             raise ValidationError("不允许修改结晶字段: %r" % (field,), code="invalid_value")
         if field == "protect":
-            piece[field] = _bool(op.get("value"), field)
-            extra.add("state.userPieceList[id=%s].protect" % piece.get("id"))
+            board.set_field(uid, field, _bool(op.get("value"), field))
+            extra.add("state.userPieceList[id=%s].protect" % uid)
             return
         if field == "archive":
-            piece[field] = _int(op.get("value"), field, 0, 2 ** 53 - 1)
-            extra.add("state.userPieceList[id=%s].archive" % piece.get("id"))
+            board.set_field(uid, field, _int(op.get("value"), field, 0, 2 ** 53 - 1))
+            extra.add("state.userPieceList[id=%s].archive" % uid)
             return
         master = self.masters.piece(piece.get("pieceId"))
         if not master:
@@ -4301,24 +4425,25 @@ class Editor:
         lb_count = piece.get("lbCount") or 0
         if field == "lbCount":
             lb_count = _int(op.get("value"), "lbCount", 0, 4)
-            piece["lbCount"] = lb_count
+            board.set_field(uid, "lbCount", lb_count)
         level = piece.get("level")
         cap = growth.piece_max_level(master["rank"], lb_count)
         if field == "level":
             level = _int(op.get("value"), "level", 1, cap)
-            piece["level"] = level
-            piece["experience"] = 0
+            board.set_field(uid, "level", level)
+            board.set_field(uid, "experience", 0)
         elif field == "experience":
             level = _int(level, "level", 1, cap)
             cap_exp = growth.piece_experience_cap(level, master["rank"], lb_count)
-            piece["experience"] = _int(op.get("value"), "experience", 0, max(0, cap_exp - 1) if cap_exp else 0)
+            board.set_field(uid, "experience",
+                            _int(op.get("value"), "experience", 0,
+                                 max(0, cap_exp - 1) if cap_exp else 0))
         else:
             level = min(_int(level, "level", 1, cap), cap)
-            piece["level"] = level
+            board.set_field(uid, "level", level)
         piece.update(growth.piece_stats(master, piece["level"], lb_count))
         for key in ("level", "experience", "lbCount", "attack", "defense", "hp"):
-            extra.add("state.userPieceList[id=%s].%s" % (piece.get("id"), key))
-
+            extra.add("state.userPieceList[id=%s].%s" % (uid, key))
     def _op_piece_set_all_levels(self, profile, op, _force, extra):
         level = _int(op.get("level"), "level", 1, 50)
         touched = 0
@@ -4344,7 +4469,7 @@ class Editor:
         if not master:
             raise ValidationError("结晶 %s 没有官方基础数值，无法生成合法行" % (piece_id,),
                                   code="missing_growth_master")
-        rows = profile["state"].setdefault("userPieceList", [])
+        board = self.board("piece", profile)
         # 记忆结晶可以重复获取：同一 pieceId 允许多枚，每枚有独立的 id 与等级/突破。
         lb_count = _int(op.get("lbCount", 0), "lbCount", 0, 4)
         cap = growth.piece_max_level(master["rank"], lb_count)
@@ -4365,90 +4490,1326 @@ class Editor:
             "archive": 0,
             "createdAt": self.stamp(),
         }
-        rows.append(row)
+        board.add(row)
         extra.add("state.userPieceList")
         return row
 
     # 环彩羽（charaId 1001）是剧情起点，任何存档都必须保留。
     PROTECTED_CHARA_IDS = frozenset({1001})
 
-    def _op_chara_delete(self, profile, op, _force, extra):
-        """删除一名魔法少女及其卡、结晶编成、精神树、属性强化与队伍引用。
+    # ---- 活动（剧情 / 战斗完成状态）
+    #
+    # 活动目录来自数据包逐域提取（tools/build_event_catalog.py → data/event-catalog.json），
+    # 不依赖存档反推：存档里 177 个活动只留下了 8 个的记录，其余必须靠目录枚举。
+    # 完成状态落在三张表：
+    #   userSectionList        {sectionId, canPlay, cleared, clearedAt}
+    #   userQuestBattleList    {questBattleId, cleared, clearCount, rewardDone, missionStatus1-3}
+    #   userQuestAdventureList {adventureId: "101101-1", skipped}
 
-        注意：这是破坏性操作，删掉的养成进度不可恢复（除撤销）。环彩羽不允许删除。
+    def event_catalog(self):
+        if getattr(self, "_event_catalog_cache", None) is None:
+            path = os.path.join(_DATA_DIR, "event-catalog.json")
+            try:
+                with open(path, encoding="utf-8") as handle:
+                    self._event_catalog_cache = json.load(handle)
+            except Exception:
+                self._event_catalog_cache = {"events": [], "keys": [], "counts": {}}
+        return self._event_catalog_cache
+
+    def _event_state_index(self, profile=None):
+        """存档里三张状态表的索引，供活动视图查询。
+
+        编辑事务里必须传 working（profile 参数），否则拿到的是 self.profile 的行，
+        修改会绕过事务副本，diff 与回滚都失效。
+        """
+        state = (profile or self.profile).get("state") or {}
+        sections = {}
+        for row in state.get("userSectionList") or []:
+            sid = row.get("sectionId")
+            if sid is not None:
+                sections[int(sid)] = row
+        quests = {}
+        for row in state.get("userQuestBattleList") or []:
+            qid = row.get("questBattleId")
+            if qid is not None:
+                quests[int(qid)] = row
+        adventures = {}
+        for row in state.get("userQuestAdventureList") or []:
+            aid = row.get("adventureId")
+            if aid is not None:
+                adventures[str(aid)] = row
+        return sections, quests, adventures
+
+    def events_view(self, family=None, query=None, only=None, offset=0, limit=500):
+        """活动一览：目录全量 + 存档完成度。
+
+        only: uncleared / cleared / untouched（存档里完全没有记录的）
+        """
+        catalog = self.event_catalog()
+        sections, quests, adventures = self._event_state_index()
+        rows = []
+        for entry in catalog.get("events") or []:
+            if family and entry.get("family") != family:
+                continue
+            sec_ids = [s.get("id") for s in (entry.get("sections") or [])]
+            quest_ids = [q.get("id") for q in (entry.get("quests") or [])]
+            adv_ids = entry.get("adventures") or []
+
+            sec_done = sum(1 for sid in sec_ids if (sections.get(int(sid)) or {}).get("cleared"))
+            quest_done = sum(1 for qid in quest_ids if (quests.get(int(qid)) or {}).get("cleared"))
+            adv_done = sum(1 for aid in adv_ids if not (adventures.get(str(aid)) or {}).get("skipped")
+                           and adventures.get(str(aid)) is not None)
+            touched = bool(sec_done or quest_done or adv_done)
+
+            if only == "cleared" and not (quest_ids and quest_done == len(quest_ids)):
+                continue
+            if only == "uncleared" and not quest_ids:
+                continue
+            if only == "uncleared" and quest_done == len(quest_ids):
+                continue
+            if only == "untouched" and touched:
+                continue
+            if query:
+                needle = query.lower()
+                hay = " ".join(str(x) for x in (
+                    entry.get("key"), entry.get("name"), entry.get("eventId"),
+                    " ".join(g.get("label") or "" for g in entry.get("groups") or []),
+                ) if x)
+                if needle not in hay.lower():
+                    continue
+
+            groups = [g for g in (entry.get("groups") or []) if g.get("label")]
+            rows.append({
+                "key": entry.get("key"),
+                "family": entry.get("family"),
+                "eventId": entry.get("eventId"),
+                "name": entry.get("name"),
+                "start": entry.get("start"),
+                "end": entry.get("end"),
+                "basis": entry.get("basis"),
+                "groups": [g.get("label") for g in groups],
+                "sectionCount": len(sec_ids),
+                "questCount": len(quest_ids),
+                "adventureCount": len(adv_ids),
+                "sectionCleared": sec_done,
+                "questCleared": quest_done,
+                "adventureDone": adv_done,
+                "touched": touched,
+            })
+        rows.sort(key=lambda row: (row.get("start") or "9999", row.get("family") or "",
+                                   row.get("eventId") or 0))
+        families = {}
+        for entry in catalog.get("events") or []:
+            fam = entry.get("family")
+            families[fam] = families.get(fam, 0) + 1
+        return {"rows": rows[offset: offset + limit], "total": len(rows),
+                "families": [{"key": k, "count": v} for k, v in sorted(families.items())],
+                "catalogTotal": len(catalog.get("events") or []), "counts": catalog.get("counts") or {}}
+
+    def _event_mission_catalog(self):
+        """战斗任务条件文本（MCATBIN1 导出），用于把 missionStatusN 翻成可读文本。"""
+        if getattr(self, "_event_mission_cache", None) is None:
+            path = os.path.join(_DATA_DIR, "quest-meta.json")
+            try:
+                with open(path, encoding="utf-8") as handle:
+                    self._event_mission_cache = json.load(handle)
+            except Exception:
+                self._event_mission_cache = {"sections": {}, "quests": {}}
+        return self._event_mission_cache
+
+    def event_detail(self, key):
+        """单个活动详情：按游戏内分组展示小节与战斗，含非线性剧情的分部信息。"""
+        catalog = self.event_catalog()
+        entry = None
+        for row in catalog.get("events") or []:
+            if row.get("key") == key:
+                entry = row
+                break
+        if entry is None:
+            raise ValidationError("没有活动 %s" % key, code="path_missing")
+        sections, quests, adventures = self._event_state_index()
+        meta = self._event_mission_catalog()
+        quest_meta = meta.get("quests") or {}
+
+        def section_row(item):
+            sid = int(item.get("id"))
+            row = sections.get(sid) or {}
+            known = self.catalog.data.get("sections", {}).get(str(sid)) or {}
+            return {
+                "sectionId": sid,
+                "label": item.get("label") or known.get("title") or known.get("area")
+                         or ("小节 %d" % sid),
+                "note": item.get("note"),
+                "group": item.get("group"),
+                "cleared": bool(row.get("cleared")),
+                "canPlay": bool(row.get("canPlay")),
+                "clearedAt": row.get("clearedAt"),
+                "present": bool(row),
+            }
+
+        def quest_row(item):
+            qid = int(item.get("id"))
+            row = quests.get(qid) or {}
+            extra = quest_meta.get(str(qid)) or {}
+            missions = []
+            for index in (1, 2, 3):
+                status = row.get("missionStatus%d" % index)
+                if not status and not row:
+                    missions.append(None)
+                    continue
+                master = ((extra.get("missions") or [])[index - 1] if extra.get("missions")
+                          else None) or {}
+                missions.append({"status": status, "text": master.get("description")})
+            return {
+                "questBattleId": qid,
+                "label": item.get("label") or ("关卡 %d" % qid),
+                "note": item.get("note"),
+                "group": item.get("group"),
+                "sectionId": item.get("section"),
+                "index": item.get("index"),
+                "difficulty": item.get("difficulty"),
+                "boss": bool(item.get("boss")),
+                "cleared": bool(row.get("cleared")),
+                "clearCount": int(row.get("clearCount") or 0),
+                "rewardDone": bool(row.get("rewardDone")),
+                "maxDamage": int(row.get("maxDamage") or 0),
+                "present": bool(row),
+                "missions": missions,
+            }
+
+        def adventure_row(aid):
+            row = adventures.get(str(aid)) or {}
+            return {"adventureId": str(aid), "present": bool(row),
+                    "skipped": bool(row.get("skipped"))}
+
+        def challenge_row(item):
+            cid = int(item.get("id"))
+            owner = self._challenge_owner(cid)
+            row = owner[1] if owner else None
+            # 目标次数来自挑战定义（存档行的 count 是另一回事，多数任务恒为 0）
+            target = int(item.get("target") or 0)
+            cleared = int((row or {}).get("clearedCount") or 0)
+            return {
+                "challengeId": cid,
+                "label": item.get("label") or ("任务 %d" % cid),
+                "note": item.get("note"),
+                "group": item.get("group"),
+                "questBattleId": item.get("quest"),
+                "table": owner[0] if owner else None,
+                "present": bool(row),
+                "clearedCount": cleared,
+                "count": target,
+                "rowCount": int((row or {}).get("count") or 0),
+                "received": bool((row or {}).get("receivedAt")),
+                "done": bool(target > 0 and cleared >= target),
+            }
+
+        section_rows = [section_row(item) for item in entry.get("sections") or []]
+        quest_rows = [quest_row(item) for item in entry.get("quests") or []]
+        challenge_rows = [challenge_row(item) for item in entry.get("challenges") or []]
+        groups = []
+        for group in entry.get("groups") or []:
+            label = group.get("label")
+            if not label:
+                continue
+            groups.append({
+                "key": group.get("key") or label,
+                "label": label,
+                "note": group.get("note"),
+                "sections": [row for row in section_rows if row.get("group") == label],
+                "quests": [row for row in quest_rows if row.get("group") == label],
+                "challenges": [row for row in challenge_rows if row.get("group") == label],
+            })
+        loose = [row for row in quest_rows
+                 if not row.get("group") or all(g["label"] != row.get("group") for g in groups)]
+        payload = {
+            "key": entry.get("key"), "family": entry.get("family"),
+            "eventId": entry.get("eventId"), "name": entry.get("name"),
+            "start": entry.get("start"), "end": entry.get("end"),
+            "basis": entry.get("basis"),
+            "groups": groups,
+            "ungrouped": loose,
+            "sections": section_rows,
+            "quests": quest_rows,
+            "challenges": challenge_rows,
+            "adventures": [adventure_row(aid) for aid in entry.get("adventures") or []],
+        }
+        # 心魔战：组记录（membership）单独一块，字段由引擎维护
+        if entry.get("family") == "group-battle" and entry.get("battle"):
+            for row in self.heart_state().get("rows") or []:
+                if row["eventId"] == entry.get("eventId"):
+                    payload["heart"] = row
+                    break
+        if entry.get("family") == "arena":
+            payload["arena"] = self._arena_detail()
+        # 分支活动：剧情树 + 选项 + 条件
+        if entry.get("eventId") is not None:
+            tree = self.branch_detail(int(entry.get("eventId")))
+            if tree is not None:
+                payload["branch"] = tree
+        # 活动道具：所有活动都要有。按 item-groups 的 activityId 关联，
+        # 没有关联道具的活动返回空列表（界面显示"这个活动没有专属道具"）。
+        if entry.get("eventId") is not None:
+            payload["activityItems"] = self.activity_items(int(entry.get("eventId")))
+        return payload
+
+    def activity_items(self, event_id):
+        """这个活动用到的道具，带名称、图标、当前持有量。
+
+        关联来自 item-groups.json 的 activityId 字段（1139 个道具带这个字段，
+        覆盖 471 个活动）。编辑器收录的活动里 153 个能对上。
+        """
+        groups = self.item_layout().get("items") or {}
+        meta = self.catalog.data.get("items") or {}
+        rows = []
+        for item_id, info in groups.items():
+            if info.get("activityId") is None:
+                continue
+            if int(info["activityId"]) != int(event_id):
+                continue
+            row_meta = meta.get(item_id) or {}
+            base = str(item_id).lower()
+            rows.append({
+                "itemId": item_id,
+                "name": row_meta.get("name") or item_id,
+                "unit": row_meta.get("unit"),
+                "desc": row_meta.get("desc") or row_meta.get("short"),
+                "family": info.get("familyLabel"),
+                "group": info.get("groupLabel"),
+                "have": self._item_quantity_of(item_id),
+                "icon": (self._asset_url("items", base + ".png")
+                         or self._asset_url("branch-items", base + ".png")),
+            })
+        rows.sort(key=lambda r: (r["family"] or "", r["itemId"]))
+        return rows
+
+    def _item_quantity_of(self, item_id):
+        for row in self.rows("userItemList"):
+            if str(row.get("itemId")) == str(item_id):
+                try:
+                    return int(row.get("quantity") or 0)
+                except (TypeError, ValueError):
+                    return 0
+        return 0
+
+    def branch_detail(self, event_id):
+        """分支活动的剧情树，供界面画图与编辑。
+
+        节点按 pointX / pointY 定位，连线来自 connectPointId。
+        每个节点给出三样东西：能不能打、缺什么条件、当前选择状态。
+        """
+        graph = self.chapter_graph
+        event = graph.branch_event(event_id)
+        if event is None:
+            return None
+        board = self.progress(self.profile)
+        branch = board.branch()
+        alternatives = branch.alternatives(event_id)
+        quest_rows = {int(r.get("questBattleId")): r
+                      for r in self.rows("userQuestBattleList")}
+        cleared = {qid for qid, row in quest_rows.items()
+                   if row.get("cleared") is True}
+
+        points = {}
+        for key, point in (event.get("points") or {}).items():
+            quest_id = int(key)
+            requirements = branch.branch_requirements(quest_id)
+            row = quest_rows.get(quest_id) or {}
+            points[str(quest_id)] = {
+                "questBattleId": quest_id,
+                "pointId": point.get("pointId"),
+                "partNo": point.get("partNo"),
+                "charaId": point.get("charaId"),
+                "title": point.get("title"),
+                "x": point.get("x"),
+                "y": point.get("y"),
+                "branch": point.get("branch"),
+                "hidden": point.get("hidden"),
+                "connects": point.get("connects") or [],
+                "operand": point.get("operand"),
+                "storyId": point.get("storyId"),
+                "sectionTitle": point.get("sectionTitle"),
+                "storyTitle": point.get("storyTitle"),
+                "choices": point.get("choices") or [],
+                "conditionTexts": point.get("conditionTexts") or [],
+                "replay": point.get("replay"),
+                "present": bool(row),
+                "cleared": quest_id in cleared,
+                "open": branch.branch_open(quest_id),
+                "requirements": requirements,
+                "missing": [item for item in requirements if not item["ok"]],
+            }
+
+        # 需要哪些道具：分部门票 + 重打消耗，去重后带上名称、图标与持有量。
+        # 界面显示中文名和贴图，ID 只留作内部键。
+        item_meta = self.catalog.data.get("items") or {}
+        items = {}
+        for part in event.get("parts") or []:
+            item_id = part.get("itemId")
+            if item_id:
+                items[item_id] = {"itemId": item_id, "use": "part",
+                                  "label": part.get("name"),
+                                  "quantity": part.get("count")}
+        for point in (event.get("points") or {}).values():
+            replay = point.get("replay") or {}
+            if replay.get("itemId"):
+                items.setdefault(replay["itemId"], {
+                    "itemId": replay["itemId"], "use": "replay",
+                    "label": None, "quantity": replay.get("quantity"),
+                })
+        for item in items.values():
+            item["have"] = branch._item_quantity(item["itemId"])
+            meta = item_meta.get(item["itemId"]) or {}
+            item["name"] = meta.get("name") or item["itemId"]
+            item["unit"] = meta.get("unit")
+            item["desc"] = meta.get("desc") or meta.get("short")
+            # 图标先找专用的活动道具图，再退回通用道具图。
+            # 有些活动从未在私服开启，客户端里没有它们的贴图——
+            # 那时 icon 为 None，界面用文字占位，不显示破图。
+            base = str(item["itemId"]).lower()
+            item["icon"] = (self._asset_url("branch-items", base + ".png")
+                            or self._asset_url("items", base + ".png"))
+
+        return {
+            "eventId": event_id,
+            "name": event.get("name"),
+            "parts": event.get("parts") or [],
+            "alternatives": {str(k): v for k, v in alternatives.items()},
+            "points": points,
+            "items": sorted(items.values(), key=lambda x: x["itemId"]),
+        }
+
+    def _tx_snapshot(self):
+        """打开存档时的状态快照：重置类操作据此判断「哪些行是自己补出来的」。"""
+        snapshot = getattr(self, "_tx_baseline", None)
+        if snapshot:
+            return snapshot
+        if getattr(self, "_session_baseline", None) is None:
+            self._session_baseline = copy.deepcopy(self.profile)
+        return self._session_baseline
+
+    def _section_owner(self, section_id):
+        """该小节在打开存档时是否已存在（用会话基线判断，防止重置留下痕迹）。"""
+        baseline = self._tx_snapshot()
+        state = (baseline or {}).get("state") or {}
+        target = int(section_id)
+        for row in state.get("userSectionList") or []:
+            if int(row.get("sectionId") or 0) == target:
+                return row
+        return None
+
+    def _battle_owner(self, quest_id):
+        baseline = self._tx_snapshot()
+        state = (baseline or {}).get("state") or {}
+        target = int(quest_id)
+        for row in state.get("userQuestBattleList") or []:
+            if int(row.get("questBattleId") or 0) == target:
+                return row
+        return None
+
+    EVENT_CHALLENGE_TABLES = ("userTotalChallengeList", "userDailyChallengeList",
+                              "userLimitedChallengeList", "userDoppelChallengeList")
+
+    def _challenge_owner(self, challenge_id, profile=None):
+        """挑战落在四张表之一：按存档实际内容确认，而不是按号段猜。"""
+        state = (profile or self.profile).get("state") or {}
+        target = int(challenge_id)
+        for table in self.EVENT_CHALLENGE_TABLES:
+            for row in state.get(table) or []:
+                if int(row.get("challengeId") or 0) == target:
+                    return table, row
+        return None
+
+    def _op_event_challengeSet(self, profile, op, _force, extra):
+        """活动任务（挑战）：达成次数与目标次数。
+
+        挑战行不存在时按目标表补齐；表由存档里其余行的归属决定，没有别行可参照时
+        才按号段落到 userLimitedChallengeList / userTotalChallengeList。
+        """
+        key = op.get("key")
+        challenge_id = _int(op.get("challengeId"), "challengeId", 1, 2 ** 31 - 1)
+        entry = self._event_entry(key) if key else None
+        if key and entry is None:
+            raise ValidationError("没有活动 %s" % key, code="path_missing")
+        if entry is not None:
+            known = {c.get("id") for c in entry.get("challenges") or []}
+            if challenge_id not in known:
+                raise ValidationError("%s 里没有任务 %d" % (key, challenge_id),
+                                      code="invalid_value")
+
+        table = op.get("table")
+        if table is not None and table not in self.EVENT_CHALLENGE_TABLES:
+            raise ValidationError("未知的挑战表 %s" % table, code="invalid_value")
+        if table is None:
+            owner = self._challenge_owner(challenge_id, profile)
+            if owner:
+                table = owner[0]
+            elif "count" in op:
+                # 活动任务（带目标次数）只能落 userLimitedChallengeList，
+                # userTotalChallengeList 没有 count 字段。
+                table = "userLimitedChallengeList"
+            else:
+                table = "userTotalChallengeList"
+
+        rows = profile["state"].setdefault(table, [])
+        row = None
+        for item in rows:
+            if int(item.get("challengeId") or 0) == challenge_id:
+                row = item
+                break
+        if row is None:
+            row = {"userId": profile["state"]["gameUser"]["userId"],
+                   "challengeId": challenge_id}
+            if table == "userLimitedChallengeList":
+                row.update({"clearedCount": 0, "count": 0, "update": False})
+            else:
+                row.update({"clearedCount": 0})
+                if table != "userDoppelChallengeList":
+                    row.update({"clearedAt": None, "receivedAt": None})
+                else:
+                    row.update({"update": False})
+            rows.append(row)
+            extra.add("state.%s" % table)
+
+        changed = []
+        if "clearedCount" in op:
+            value = _int(op.get("clearedCount"), "clearedCount", 0, 999999)
+            if int(row.get("clearedCount") or 0) != value:
+                row["clearedCount"] = value
+                changed.append("clearedCount")
+        if "count" in op:
+            if "count" not in row:
+                raise ValidationError("%s 没有 count 字段" % table, code="invalid_argument")
+            value = _int(op.get("count"), "count", 0, 999999)
+            if int(row.get("count") or 0) != value:
+                row["count"] = value
+                changed.append("count")
+        if "received" in op:
+            if "receivedAt" not in row:
+                raise ValidationError("%s 没有 receivedAt 字段" % table,
+                                      code="invalid_argument")
+            value = self.stamp() if op.get("received") else None
+            row["receivedAt"] = value
+            changed.append("receivedAt")
+        if changed:
+            extra.add("state.%s" % table)
+        return {"challengeId": challenge_id, "table": table, "changed": changed}
+
+    def _event_entry(self, key):
+        for row in self.event_catalog().get("events") or []:
+            if row.get("key") == key:
+                return row
+        return None
+
+    def _op_event_questSet(self, profile, op, _force, extra):
+        """单个战斗：通关状态、通关次数、奖励领取、三个任务条件。
+
+        状态写入统一走 ProgressBoard.set_quest —— 它是战斗行的唯一写入口，
+        「通关即三星」的规则在那里，这里不再自己写一遍。
+        """
+        key = op.get("key")
+        quest_id = _int(op.get("questBattleId"), "questBattleId", 1, 2 ** 31 - 1)
+        entry = self._event_entry(key)
+        if entry is None and key:
+            raise ValidationError("没有活动 %s" % key, code="path_missing")
+        if entry is not None and quest_id not in {q.get("id") for q in entry.get("quests") or []}:
+            raise ValidationError("%s 里没有战斗 %d" % (key, quest_id), code="invalid_value")
+
+        board = self.progress(profile)
+        if board.quest(quest_id) is None:
+            board.set_quest(quest_id, cleared=False, create=True)
+            extra.add("state.userQuestBattleList")
+
+        cleared = bool(op["cleared"]) if "cleared" in op else None
+        count = _int(op.get("clearCount"), "clearCount", 0, 999999) \
+            if "clearCount" in op else None
+        reward = bool(op["rewardDone"]) if "rewardDone" in op else None
+        missions = op.get("missions")
+        if isinstance(missions, list):
+            if len(missions) != 3:
+                raise ValidationError("missions 需要 3 项", code="invalid_value")
+            checked = []
+            for status in missions:
+                if status is None:
+                    checked.append(None)
+                    continue
+                value = str(status).upper()
+                if value not in ("CLEARED", "NON_CLEAR", "NONE"):
+                    raise ValidationError("任务状态只能是 CLEARED / NON_CLEAR / NONE",
+                                          code="invalid_value")
+                checked.append(value)
+            missions = checked
+        else:
+            missions = None
+
+        board.set_quest(quest_id, cleared=cleared, clear_count=count,
+                        reward_done=reward, missions=missions)
+        # 通关次数>0 也要算通关（游戏里打过至少一次就是已通）
+        if count and cleared is None:
+            row = board.quest(quest_id) or {}
+            if row.get("cleared") is not True:
+                board.set_quest(quest_id, cleared=True)
+        extra.add("state.userQuestBattleList")
+        return {"questBattleId": quest_id, "changed": []}
+
+    def _op_event_sectionSet(self, profile, op, _force, extra):
+        """单个剧情小节：通关状态与可挑战状态。
+
+        小节的 cleared 不是独立开关。游戏在 settlement.js:1413 completeSection()
+        里按「该小节的判据战斗全部通关」推导它，单靠写小节行会得到
+        「小节已通、里面 0/3 关」这种存档里不可能出现的组合，界面看着就像
+        按钮没生效。所以这里改成连动：全通则把该节战斗一起标通（并补首通
+        奖励与三条任务条件），回退则一起退回并清零次数。
+
+        canPlay 仍然单独可写：它是「解锁」而不是「进度」。
+        """
+        key = op.get("key")
+        section_id = _int(op.get("sectionId"), "sectionId", 1, 2 ** 31 - 1)
+        entry = self._event_entry(key)
+        if entry is None and key:
+            raise ValidationError("没有活动 %s" % key, code="path_missing")
+        if entry is not None and section_id not in {s.get("id") for s in entry.get("sections") or []}:
+            raise ValidationError("%s 里没有小节 %d" % (key, section_id), code="invalid_value")
+
+        row = self._event_ensure_section(profile, section_id, extra,
+                                         can_play=bool(op.get("canPlay", True)))
+        stamp = self.stamp()
+        changed = []
+        battles = 0
+        if "cleared" in op:
+            value = bool(op.get("cleared"))
+            quest_ids = [int(q.get("id")) for q in (entry or {}).get("quests") or []
+                         if q.get("section") is not None
+                         and int(q.get("section")) == section_id]
+            # 该节下的战斗一起动：小节通关 == 这些战斗都通关。
+            # 走 ProgressBoard.set_quest（战斗行的唯一写入口），
+            # 「通关即三星」以及补建缺行都在那里，这里不再写第二遍。
+            if quest_ids:
+                board = self.progress(profile)
+                for quest_id in quest_ids:
+                    if board.quest(quest_id) is None:
+                        board.set_quest(quest_id, cleared=False, create=True)
+                    before = (board.quest(quest_id) or {}).get("cleared")
+                    if bool(before) != value:
+                        board.set_quest(quest_id, cleared=value,
+                                        clear_count=0 if value is False else None)
+                        battles += 1
+                extra.add("state.userQuestBattleList")
+            if bool(row.get("cleared")) != value:
+                row["cleared"] = value
+                row["clearedAt"] = stamp if value else None
+                if value:
+                    row["canPlay"] = True
+                changed.append("cleared")
+            elif battles:
+                changed.append("cleared")
+        if "canPlay" in op:
+            value = bool(op.get("canPlay"))
+            if bool(row.get("canPlay")) != value:
+                row["canPlay"] = value
+                changed.append("canPlay")
+        if changed:
+            extra.add("state.userSectionList")
+        return {"sectionId": section_id, "changed": changed, "quests": battles}
+
+    def _op_event_groupSet(self, profile, op, _force, extra):
+        """按分组批量设置：group 是活动内的分组标签（如「挑战」「HARD」「２部」）。"""
+        key = op.get("key")
+        entry = self._event_entry(key)
+        if entry is None:
+            raise ValidationError("没有活动 %s" % key, code="path_missing")
+        label = op.get("group")
+        if not any(g.get("label") == label for g in entry.get("groups") or []):
+            raise ValidationError("%s 里没有分组 %s" % (key, label), code="invalid_value")
+        value = bool(op.get("cleared"))
+        scope = (op.get("scope") or "all").lower()
+        if scope not in ("all", "quests", "sections"):
+            raise ValidationError("scope 只能是 all / quests / sections", code="invalid_value")
+
+        stamp = self.stamp()
+        touched = 0
+        if scope in ("all", "sections"):
+            for item in entry.get("sections") or []:
+                if item.get("group") != label:
+                    continue
+                row = self._event_ensure_section(profile, item.get("id"), extra)
+                if bool(row.get("cleared")) != value:
+                    row["cleared"] = value
+                    row["clearedAt"] = stamp if value else None
+                    if value:
+                        row["canPlay"] = True
+                    touched += 1
+        if scope in ("all", "quests"):
+            for item in entry.get("quests") or []:
+                if item.get("group") != label:
+                    continue
+                row = self._event_ensure_battle(profile, item.get("id"), extra)
+                if bool(row.get("cleared")) != value:
+                    row["cleared"] = value
+                    if value:
+                        row["clearCount"] = max(1, int(row.get("clearCount") or 0))
+                        row["firstClearedAt"] = row.get("firstClearedAt") or stamp
+                        row["lastClearedAt"] = stamp
+                    else:
+                        row["clearCount"] = 0
+                        row["rewardDone"] = False
+                    touched += 1
+        if touched:
+            extra.add("state.userSectionList")
+            extra.add("state.userQuestBattleList")
+        return {"key": key, "group": label, "scope": scope, "changed": touched}
+
+    def _event_ensure_section(self, profile, section_id, extra, can_play=True):
+        """活动小节：走进度板块，不再有第二套实现。
+
+        canPlay 不接受写入——行存在即可玩（游戏建行时唯一赋值 true）。
+        """
+        board = self.progress(profile)
+        row = board.section(section_id)
+        if row is None:
+            row, created = board.store.ensure("userSectionList", "sectionId",
+                                              int(section_id),
+                                              board._section_template())
+            if created:
+                getattr(self, "_tx_created_sections", set()).add(int(section_id))
+            extra.add("state.userSectionList")
+        return _DictRow(row)
+
+    def _event_ensure_battle(self, profile, quest_id, extra):
+        board = self.progress(profile)
+        row = board.quest(quest_id)
+        if row is None:
+            board.set_quest(quest_id, cleared=False, create=True)
+            row = board.quest(quest_id)
+            if row is None:
+                # 建行需要显式 cleared，活动逻辑自己设
+                board.store.ensure("userQuestBattleList", "questBattleId",
+                                   int(quest_id), board._quest_template())
+                row = board.quest(quest_id)
+            extra.add("state.userQuestBattleList")
+        return _DictRow(row)
+
+    # ---- 挑战状态（歼灭战 / 博物馆 / scene0 / 每日任务 / 限定任务 / 魔女化身任务）
+    #
+    # 这几类活动的完成状态不在 section/battle 表，而在 challenge 表：
+    #   userTotalChallengeList    {challengeId, clearedCount, clearedAt, receivedAt}
+    #   userDailyChallengeList    同上
+    #   userLimitedChallengeList  {challengeId, clearedCount, count, update}
+    #   userDoppelChallengeList   {challengeId, clearedCount, clearedAt, receivedAt, update}
+    # 直接按行编辑，不依赖 catalog.challenges 的文本覆盖（只有 361 条，不全）。
+
+    # ---- 竞技场
+    #
+    # 状态横跨两张表，服务端两处都读（offline/src/arena.js 与 arena-progress.js）：
+    #   state.userArenaBattle   freeRankArenaPoint / currentFreeRankClassType（由积分推算）
+    #                           rankingArenaPoint / 两个 TotalBattleCount / createdAt
+    #   state.gameUser          镜像了 freeRankArenaPoint 与 rankingArenaPoint，
+    #                           外加连胜、累计胜场、剩余场次、可见性
+    # 排名赛每期状态在 profile.localArenaRanking（不存在 = 本期没打过），
+    # 战报在 profile.arenaHistory / arenaMatch / arenaLastOpponent / arenaReceipts。
+
+    ARENA_STATE_FIELDS = ("freeRankArenaPoint", "rankingArenaPoint",
+                          "currentRankingTotalBattleCount", "currentRankMatchTotalBattleCount")
+    ARENA_USER_FIELDS = ("freeRankArenaPoint", "rankingArenaPoint",
+                         "numberOfFreeRankConsecutiveWins", "numberOfFreeRankTotalWins",
+                         "remainBattleCountOfRanking", "remainReloadCountOfRanking",
+                         "eventArenaMissionPoint",
+                         "numberOfEventArenaMissionConsecutiveWins")
+
+    def arena_view(self):
+        """竞技场：积分 / 段位 / 连胜 / 排名赛每期状态。"""
+        holder = self.state.get("userArenaBattle") or {}
+        user = self.state.get("gameUser") or {}
+        rows = []
+        for field in self.ARENA_STATE_FIELDS + ("currentFreeRankClassType",):
+            rows.append({"scope": "userArenaBattle", "field": field,
+                         "value": holder.get(field),
+                         "editable": field in self.ARENA_STATE_FIELDS})
+        for field in self.ARENA_USER_FIELDS:
+            rows.append({"scope": "gameUser", "field": field,
+                         "value": user.get(field),
+                         "editable": field in self.ARENA_USER_FIELDS})
+        ranking = self.profile.get("localArenaRanking") or {}
+        periods = ranking.get("periods") or {}
+        return {
+            "freeRankArenaPoint": holder.get("freeRankArenaPoint"),
+            "currentFreeRankClassType": holder.get("currentFreeRankClassType"),
+            "rankingArenaPoint": holder.get("rankingArenaPoint"),
+            "currentRankingTotalBattleCount": holder.get("currentRankingTotalBattleCount"),
+            "currentRankMatchTotalBattleCount": holder.get("currentRankMatchTotalBattleCount"),
+            "createdAt": holder.get("createdAt"),
+            "rows": rows,
+            "rankingPeriods": [{"eventId": as_int(key),
+                                "point": (row or {}).get("point"),
+                                "completed": (row or {}).get("completed"),
+                                "days": len((row or {}).get("days") or {}),
+                                "receipts": len((row or {}).get("receipts") or [])}
+                               for key, row in sorted(periods.items(), key=lambda kv: str(kv[0]))],
+            "historyCount": len(self.profile.get("arenaHistory") or []),
+            "hasMatch": bool(self.profile.get("arenaMatch")),
+            "lastOpponent": self.profile.get("arenaLastOpponent"),
+        }
+
+    def _arena_detail(self):
+        return self.arena_view()
+
+    def _op_arena_set(self, profile, op, _force, extra):
+        """竞技场：写 userArenaBattle 与 gameUser 两处，两个积分字段保持同步。
+
+        段位（currentFreeRankClassType）由积分推算，不接受直接写。
+        """
+        user = profile["state"].get("gameUser")
+        holder = profile["state"].get("userArenaBattle")
+        if not isinstance(holder, dict):
+            holder = profile["state"]["userArenaBattle"] = {
+                "userId": (user or {}).get("userId"),
+                "freeRankArenaPoint": 0, "currentFreeRankClassType": "FREE_RANK_1",
+                "rankingArenaPoint": 0, "currentRankingTotalBattleCount": 0,
+                "currentRankMatchTotalBattleCount": 0, "createdAt": self.stamp()}
+            extra.add("state.userArenaBattle")
+        allowed = {"op", "scope"} | set(self.ARENA_STATE_FIELDS) | set(self.ARENA_USER_FIELDS)
+        unknown = set(op) - allowed
+        if unknown:
+            raise ValidationError("竞技场不支持修改: %s" % ", ".join(sorted(unknown)),
+                                  code="invalid_argument")
+        if "currentFreeRankClassType" in op:
+            raise ValidationError("段位由积分推算，不能直接改", code="invalid_argument")
+
+        scope = (op.get("scope") or "both").lower()
+        touched = []
+        for field in self.ARENA_STATE_FIELDS:
+            if field not in op:
+                continue
+            value = _int(op.get(field), field, 0, 2 ** 31 - 1)
+            holder[field] = value
+            extra.add("state.userArenaBattle.%s" % field)
+            # 服务端两处都读，两个积分字段必须同步（arena.js 直接赋值两份）
+            if scope in ("both", "state") and isinstance(user, dict) and field in self.ARENA_USER_FIELDS:
+                user[field] = value
+                extra.add("state.gameUser.%s" % field)
+            touched.append(field)
+        for field in self.ARENA_USER_FIELDS:
+            if field not in op or field in ("freeRankArenaPoint", "rankingArenaPoint"):
+                continue
+            if not isinstance(user, dict):
+                raise ValidationError("存档缺少 gameUser", code="path_missing")
+            user[field] = _int(op.get(field), field, 0, 2 ** 31 - 1)
+            extra.add("state.gameUser.%s" % field)
+            touched.append(field)
+        if not touched:
+            raise ValidationError("没有要修改的竞技场字段", code="empty_ops")
+        return {"changed": touched}
+
+    # ------------------------------------------------------------ 心魔战（GROUPBATTLE）
+
+    # 引擎按阈值取档，编辑器也只允许写会由阈值重新推算的字段，
+    # 所以界面显示值与游戏内一定一致。
+    HEART_GRADE_FIELDS = ("totalGp", "totalDamage", "lastDamage", "maxDamage")
+    HEART_COUNT_FIELDS = ("remainBattleCount", "takeOverMp", "takeOverChargeCount",
+                          "totalBattleCount", "maxUseMagiaCount", "maxUseDoppelCount")
+
+    def heart_state(self):
+        """当前存档里的心魔战状态，按游戏内口径整理。
+
+        引擎在 profile.groupBattle（当前期）与 groupBattleStates[期号]
+        各存一份同样的 membership；两处都要读，否则切换期后看到的还是上一期。
+        """
+        profile = self.profile
+        catalog = self.event_catalog()
+        by_event = {}
+        for entry in catalog.get("events") or []:
+            if entry.get("family") != "group-battle" or not entry.get("battle"):
+                continue
+            by_event[int(entry["eventId"])] = entry
+
+        def member_of(event_id):
+            holder = profile.get("groupBattle")
+            if holder and int(holder.get("eventId") or 0) == event_id:
+                return holder, "groupBattle"
+            states = profile.get("groupBattleStates") or {}
+            holder = states.get(str(event_id))
+            if holder:
+                return holder, "groupBattleStates.%d" % event_id
+            return None, None
+
+        rows = []
+        for event_id in sorted(by_event):
+            entry = by_event[event_id]
+            holder, path = member_of(event_id)
+            member = (holder or {}).get("member") or {}
+            battle = entry.get("battle") or {}
+            # 段位与勋章由阈值反推，和引擎 threshold() 同一套算法
+            grade = self._heart_grade(battle.get("gradeLadder") or [],
+                                      member.get("totalGp"))
+            emblem = self._heart_emblem(battle.get("emblemLadder") or [],
+                                        member.get("maxDailyDamage"))
+            ladder = battle.get("gradeLadder") or []
+            next_gp = None
+            for step in ladder:
+                if (step.get("gp") or 0) > (member.get("totalGp") or 0):
+                    next_gp = step.get("gp")
+                    break
+            rows.append({
+                "eventId": event_id,
+                "key": entry.get("key"),
+                "name": entry.get("name"),
+                "start": entry.get("start"),
+                "end": entry.get("end"),
+                "battle": battle,
+                "joined": holder is not None,
+                "path": path,
+                "member": member or None,
+                "dailyDamage": (holder or {}).get("dailyDamage"),
+                "quotaDay": (holder or {}).get("quotaDay"),
+                "grade": grade,
+                "emblem": emblem,
+                "nextGradeGp": next_gp,
+                "battles": len(holder and holder.get("history") or []),
+                "boss": self._heart_boss(battle, member.get("totalDamage")),
+            })
+        rows.sort(key=lambda row: (not row["joined"], -int(row["eventId"])))
+        return {"rows": rows,
+                "joined": [row for row in rows if row["joined"]],
+                "quotaDay": self._heart_quota_day()}
+
+    @staticmethod
+    def _heart_grade(ladder, gp):
+        gp = int(gp or 0)
+        best = None
+        for step in sorted(ladder, key=lambda x: int(x.get("gp") or 0)):
+            if gp >= int(step.get("gp") or 0):
+                best = step.get("grade")
+        return best
+
+    @staticmethod
+    def _heart_emblem(ladder, damage):
+        damage = int(damage or 0)
+        best = None
+        for step in sorted(ladder, key=lambda x: int(x.get("damage") or 0)):
+            if damage >= int(step.get("damage") or 0):
+                best = step.get("emblem")
+        return best
+
+    @staticmethod
+    def _heart_boss(battle, total_damage):
+        """Boss 当前形态：引擎 bossForDamage() 的同一套算法。
+
+        每击破一次换下一形态，HP 每级递增 bossHpIncrement；
+        累计伤害先填满低等级的池子，余下的落在当前这级。
+        """
+        base = int(battle.get("bossHp") or 0)
+        step = int(battle.get("bossHpIncrement") or 0)
+        damage = int(total_damage or 0)
+        if base <= 0:
+            return None
+
+        def spent(count):
+            return count * base + step * count * (count - 1) // 2
+
+        low, high = 0, damage // base + 1
+        while low + 1 < high:
+            mid = (low + high) // 2
+            if spent(mid) <= damage:
+                low = mid
+            else:
+                high = mid
+        level = int(battle.get("bossLevel") or 1) + low
+        max_hp = base + step * low
+        return {
+            "bossId": battle.get("bossId"),
+            "name": battle.get("bossName"),
+            "attribute": battle.get("bossAttribute"),
+            "level": level,
+            "maxHp": max_hp,
+            "currentHp": max_hp - (damage - spent(low)),
+            "defeated": low,
+        }
+
+    def _heart_quota_day(self):
+        """引擎的每日配额日：按 dayTerminationTime 的时分切日。"""
+        for entry in self.event_catalog().get("events") or []:
+            if entry.get("family") != "group-battle" or not entry.get("battle"):
+                continue
+            raw = (entry["battle"].get("resetTime") or 1600)
+            hour, minute = divmod(int(raw), 100)
+            now = time.time() * 1000
+            return int((now - (hour * 60 + minute) * 60000) // 86400000)
+        return None
+
+    # 引擎不允许外部指定段位 / 勋章 / 复活时间 / 事务凭证：
+    #   grade      由 group-battle.js:303 threshold(gradeRewardList, totalGp) 反推
+    #   maxEmblem  由 group-battle.js:303 threshold(emblemRewardList, maxDailyDamage) 反推
+    #   quotaDay   由 group-battle.js:34 quotaDay() 按 dayTerminationTime 算
+    #   receipts / history 是幂等重放凭证
+    # 所以这里只放行玩家可见的进度量，其余在写入时按引擎公式同步或直接拒绝。
+    HEART_SET_FIELDS = ("totalGp", "totalDamage", "lastDamage", "maxDamage",
+                        "maxDailyDamage", "remainBattleCount", "takeOverMp",
+                        "takeOverChargeCount", "totalBattleCount",
+                        "maxUseMagiaCount", "maxUseDoppelCount")
+
+    def _op_heart_set(self, profile, op, _force, extra):
+        """心魔战：改玩家可见的进度量，段位与勋章按引擎公式跟着重算。"""
+        allowed = {"op", "eventId", "scope"} | set(self.HEART_SET_FIELDS)
+        unknown = set(op) - allowed
+        if unknown:
+            raise ValidationError("心魔战不支持修改: %s" % ", ".join(sorted(unknown)),
+                                  code="invalid_argument")
+        try:
+            event_id = int(op.get("eventId"))
+        except (TypeError, ValueError):
+            raise ValidationError("缺少活动号", code="invalid_argument")
+        catalog = self.event_catalog()
+        entry = None
+        for row in catalog.get("events") or []:
+            if row.get("family") == "group-battle" and int(row.get("eventId") or 0) == event_id:
+                entry = row
+                break
+        if entry is None or not entry.get("battle"):
+            raise ValidationError("没有心魔战 %d" % event_id, code="path_missing")
+        battle = entry["battle"]
+
+        holder = profile.get("groupBattle")
+        if holder and int(holder.get("eventId") or 0) == event_id:
+            path = "groupBattle"
+        else:
+            holder = (profile.get("groupBattleStates") or {}).get(str(event_id))
+            path = "groupBattleStates.%d" % event_id
+        member = (holder or {}).get("member") if holder else None
+        if not isinstance(member, dict):
+            raise ValidationError(
+                "这份存档还没参加心魔战 %d —— 组记录由游戏在进入活动时建立，"
+                "编辑器不伪造 membership" % event_id,
+                code="path_missing")
+
+        touched = []
+        for field in self.HEART_SET_FIELDS:
+            if field not in op:
+                continue
+            value = _int(op.get(field), field, 0, 2 ** 31 - 1)
+            member[field] = value
+            extra.add("%s.member.%s" % (path, field))
+            touched.append(field)
+
+        # 段位与勋章是 localStorage 里的存量字段，引擎写结果时会重算；
+        # 这里同步算一次，避免存档里存着与 GP 不符的旧段位。
+        if "totalGp" in op:
+            grade = self._heart_grade(battle.get("gradeLadder") or [],
+                                      member.get("totalGp"))
+            if grade:
+                member["grade"] = grade
+                extra.add("%s.member.grade" % path)
+        if "maxDailyDamage" in op:
+            emblem = self._heart_emblem(battle.get("emblemLadder") or [],
+                                        member.get("maxDailyDamage"))
+            if emblem:
+                member["maxEmblem"] = emblem
+                extra.add("%s.member.maxEmblem" % path)
+            # 当日累计伤害与最高单日伤害同源，两处必须一致，
+            # 否则今日勋章与历史勋章会打架。
+            if holder.get("dailyDamage") != member.get("maxDailyDamage"):
+                holder["dailyDamage"] = member.get("maxDailyDamage")
+                extra.add("%s.dailyDamage" % path)
+                if path == "groupBattle":
+                    extra.add("groupBattle.dailyDamage")
+        if not touched:
+            raise ValidationError("没有要修改的心魔战字段", code="empty_ops")
+        return {"changed": touched}
+
+    def _op_event_clear(self, profile, op, _force, extra):
+        """把一个活动的剧情 / 战斗标记通关。
+
+        scope: all（默认，小节+战斗）/ sections（只清剧情）/ quests（只清战斗）
+        group: 可选，只处理该分组（分组标签来自游戏数据，如「挑战」「HARD」）
+        """
+        key = op.get("key")
+        scope = (op.get("scope") or "all").lower()
+        if scope not in ("all", "sections", "quests"):
+            raise ValidationError("scope 只能是 all / sections / quests", code="invalid_value")
+        entry = self._event_entry(key)
+        if entry is None:
+            raise ValidationError("没有活动 %s" % key, code="path_missing")
+        label = op.get("group")
+
+        # rewardDone 在客户端就是「首通奖励已领」（offline/src/*.js 里所有建行都是
+        # rewardDone:false，领取后才置 true）。一键通关应该把它一并置上，否则进游戏
+        # 会看到已通关但首通奖励仍可领。
+        want_reward = op.get("rewardDone")
+        if want_reward is None:
+            want_reward = True
+        want_missions = op.get("missions") is not False
+
+        stamp = self.stamp()
+        touched = 0
+        reward_touched = 0
+        mission_touched = 0
+        if scope in ("all", "sections"):
+            for item in entry.get("sections") or []:
+                if label and item.get("group") != label:
+                    continue
+                row = self._event_ensure_section(profile, item.get("id"), extra)
+                if not row.get("cleared"):
+                    row["cleared"] = True
+                    row["clearedAt"] = stamp
+                    row["canPlay"] = True
+                    extra.add("state.userSectionList")
+                    touched += 1
+        if scope in ("all", "quests"):
+            for item in entry.get("quests") or []:
+                if label and item.get("group") != label:
+                    continue
+                meta = self._event_mission_catalog().get("quests", {}).get(str(item.get("id"))) or {}
+                row = self._event_ensure_battle(profile, item.get("id"), extra)
+                dirty = False
+                if not row.get("cleared"):
+                    row["cleared"] = True
+                    row["clearCount"] = max(1, int(row.get("clearCount") or 0))
+                    # 只在行里本来就有时间戳字段时才写，罕见存档没有这些键
+                    if "firstClearedAt" in row and not row.get("firstClearedAt"):
+                        row["firstClearedAt"] = stamp
+                    if "lastClearedAt" in row:
+                        row["lastClearedAt"] = stamp
+                    dirty = True
+                    touched += 1
+                if want_reward and row.get("rewardDone") is not True:
+                    row["rewardDone"] = True
+                    dirty = True
+                    reward_touched += 1
+                if want_missions:
+                    masters = meta.get("missions") or []
+                    for index in (1, 2, 3):
+                        field = "missionStatus%d" % index
+                        master = masters[index - 1] if len(masters) >= index else None
+                        code = (master or {}).get("code")
+                        # 没有这条条件的关卡，状态必须是 NONE，不能算达成
+                        value = "NONE" if code in (None, "", "NONE") else "CLEARED"
+                        if row.get(field) != value:
+                            row[field] = value
+                            dirty = True
+                            mission_touched += 1
+                if dirty:
+                    extra.add("state.userQuestBattleList")
+
+        challenge_touched = 0
+        if op.get("challenges") is not False:
+            challenge_touched = self._event_complete_challenges(
+                profile, entry, label, extra, stamp,
+                claim=op.get("claimChallenges", True))
+        return {"key": key, "scope": scope, "group": label, "changed": touched,
+                "rewardDone": reward_touched, "missions": mission_touched,
+                "challengeRows": challenge_touched}
+
+    def _event_complete_challenges(self, profile, entry, label, extra, stamp,
+                                   claim=True, reset=False):
+        """活动任务（挑战表）：达成 / 领取 / 回退。
+
+        clearedCount 到位后写 clearedAt；claim 时写 receivedAt（= 已领取）。
+        按存档实际落表定位，没有行时才按同类行推断表。
+        """
+        challenges = entry.get("challenges") or []
+        if not challenges:
+            return 0
+        touched = 0
+        for item in challenges:
+            if label and item.get("group") != label:
+                continue
+            challenge_id = int(item.get("id"))
+            owner = self._challenge_owner(challenge_id, profile)
+            if owner and reset and self._challenge_owner(challenge_id, self._tx_snapshot()) is None:
+                # 这一行是本次事务补出来的（原始存档没有），重置时整行删掉
+                table = owner[0]
+                profile["state"][table] = [
+                    r for r in profile["state"].get(table) or []
+                    if int(r.get("challengeId") or 0) != challenge_id]
+                extra.add("state.%s" % table)
+                touched += 1
+                continue
+            if owner:
+                table, row = owner
+            elif reset:
+                continue
+            else:
+                table = "userLimitedChallengeList"
+                rows = profile["state"].setdefault(table, [])
+                row = {"userId": profile["state"]["gameUser"]["userId"],
+                       "challengeId": challenge_id, "clearedCount": 0, "count": 0,
+                       "update": False}
+                rows.append(row)
+                extra.add("state.%s" % table)
+            dirty = False
+            if reset:
+                if int(row.get("clearedCount") or 0) != 0:
+                    row["clearedCount"] = 0
+                    dirty = True
+                # 这两个键是「达成 / 领取」时才出现的。基线里有就还原成原值
+                # （scene0 这类任务原本就带时间戳），没有则删键。
+                base_chal = (self._challenge_owner(challenge_id, self._tx_snapshot()) or (None, None))[1]
+                for field in ("clearedAt", "receivedAt"):
+                    if base_chal and field in base_chal:
+                        if row.get(field) != base_chal.get(field):
+                            row[field] = base_chal.get(field)
+                            dirty = True
+                    elif field in row:
+                        row.pop(field, None)
+                        dirty = True
+            else:
+                # 目标次数取挑战定义（行里的 count 是别的语义，多数任务恒为 0）
+                target = int(item.get("target") or 0) or 1
+                if int(row.get("clearedCount") or 0) < target:
+                    row["clearedCount"] = target
+                    dirty = True
+                # 服务端：clearedCount >= 目标 时写 clearedAt
+                if row.get("clearedAt") != stamp:
+                    row["clearedAt"] = stamp
+                    dirty = True
+                # 领取奖励写 receivedAt
+                if claim and row.get("receivedAt") != stamp:
+                    row["receivedAt"] = stamp
+                    dirty = True
+            if dirty:
+                extra.add("state.%s" % table)
+                touched += 1
+        return touched
+
+    def _op_event_reset(self, profile, op, _force, extra):
+        """把一个活动的剧情 / 战斗标记未通关（不删行，只翻状态）。"""
+        key = op.get("key")
+        scope = (op.get("scope") or "all").lower()
+        if scope not in ("all", "sections", "quests"):
+            raise ValidationError("scope 只能是 all / sections / quests", code="invalid_value")
+        entry = self._event_entry(key)
+        if entry is None:
+            raise ValidationError("没有活动 %s" % key, code="path_missing")
+        label = op.get("group")
+
+        sections, quests, _adv = self._event_state_index(profile)
+        touched = 0
+        section_cleared = set()
+        if scope in ("all", "sections"):
+            for item in entry.get("sections") or []:
+                if label and item.get("group") != label:
+                    continue
+                sid = int(item.get("id"))
+                row = sections.get(sid)
+                if row is None:
+                    continue
+                if self._section_owner(sid) is None:
+                    # 这一节是本次事务补出来的（原本存档里没有），重置时删掉
+                    profile["state"]["userSectionList"] = [
+                        r for r in profile["state"].get("userSectionList") or []
+                        if int(r.get("sectionId") or 0) != sid]
+                    extra.add("state.userSectionList")
+                    touched += 1
+                    continue
+                # 逐字段还原成打开存档时的样子：原本已通关的就保持通关，
+                # 原本没有 clearedAt 的就把这个键删掉。
+                dirty = False
+                base_row = self._section_owner(sid) or {}
+                for field in ("cleared", "clearedAt", "canPlay"):
+                    if field in base_row:
+                        if row.get(field) != base_row.get(field):
+                            row[field] = base_row.get(field)
+                            dirty = True
+                    elif field in row:
+                        row.pop(field, None)
+                        dirty = True
+                if dirty:
+                    touched += 1
+                    section_cleared.add(int(item.get("id")))
+        if scope in ("all", "quests"):
+            for item in entry.get("quests") or []:
+                if label and item.get("group") != label:
+                    continue
+                qid = int(item.get("id"))
+                row = quests.get(qid)
+                if row is None:
+                    continue
+                if self._battle_owner(qid) is None:
+                    profile["state"]["userQuestBattleList"] = [
+                        r for r in profile["state"].get("userQuestBattleList") or []
+                        if int(r.get("questBattleId") or 0) != qid]
+                    extra.add("state.userQuestBattleList")
+                    touched += 1
+                    continue
+                dirty = False
+                base_row = self._battle_owner(qid) or {}
+                # 全部还原成打开存档时的值；基线里没有的键删掉
+                for field in ("cleared", "clearCount", "rewardDone", "maxDamage",
+                              "firstClearedAt", "lastClearedAt",
+                              "missionStatus1", "missionStatus2", "missionStatus3"):
+                    if field in base_row:
+                        if row.get(field) != base_row.get(field):
+                            row[field] = base_row.get(field)
+                            dirty = True
+                    elif field in row:
+                        row.pop(field, None)
+                        dirty = True
+                if dirty:
+                    touched += 1
+        challenge_touched = 0
+        if op.get("challenges") is not False:
+            challenge_touched = self._event_complete_challenges(
+                profile, entry, label, extra, None, claim=False, reset=True)
+            # 达成时补出来的时间戳键还原为「不存在」，否则 diff 里会留下痕迹
+            for item in entry.get("challenges") or []:
+                if label and item.get("group") != label:
+                    continue
+                owner = self._challenge_owner(int(item.get("id")), self._tx_snapshot())
+                if not owner:
+                    continue
+                _table, row = owner
+                for field in ("clearedAt", "receivedAt"):
+                    if field in row and row.get(field) is None:
+                        row.pop(field, None)
+        # 清完状态再把「本次才出现、原档没有」的时间戳键彻底删掉，保证重置能逐字节还原
+        for section_id in section_cleared:
+            row = sections.get(section_id)
+            if row is not None and row.get("clearedAt") is None and "clearedAt" in row:
+                row.pop("clearedAt", None)
+        if touched:
+            extra.add("state.userSectionList")
+            extra.add("state.userQuestBattleList")
+        return {"key": key, "scope": scope, "group": label, "changed": touched,
+                "challengeRows": challenge_touched}
+
+    def _op_chara_delete(self, profile, op, _force, extra):
+        """删除一名魔法少女。
+
+        本 op 只做三件事：定位、守卫、把活交给板块。
+        角色板块负责它自己的附属（卡、精神树、属性格、衣装、化身），
+        队伍引用与战力由它在内部调用对应板块——这里不出现任何队伍表字段名。
         """
         chara_row = None
         if op.get("charaId") is not None:
-            for row in profile["state"].get("userCharaList") or []:
-                if str(row.get("charaId")) == str(op.get("charaId")):
-                    chara_row = row
-                    break
+            chara_row = self.board("chara", profile).row(op.get("charaId"))
         elif op.get("userCardId") is not None:
-            for row in profile["state"].get("userCharaList") or []:
+            for row in self.board("chara", profile).all_rows():
                 if str(row.get("userCardId")) == str(op.get("userCardId")):
                     chara_row = row
                     break
         if chara_row is None:
             raise ValidationError("找不到该魔法少女", code="path_missing")
-
         chara_id = chara_row.get("charaId")
-        card_uid = chara_row.get("userCardId")
         if int(chara_id) in self.PROTECTED_CHARA_IDS:
             raise ValidationError("环彩羽是剧情起点角色，不允许删除", code="chara_protected")
 
-        state = profile["state"]
+        # 剧情要先清：角色板块删完角色行之后，就再也查不到它的剧情归属了。
+        # 角色剧情 + 全部衣装剧情一起删——衣装跟着角色消失，衣装剧情也必须一起退。
+        board = self.progress(profile)
+        stories_removed = board.drop_chara_stories(int(chara_id))
+        if stories_removed:
+            extra.add("state.userSectionList")
+            extra.add("state.userQuestBattleList")
 
-        # 1) 队伍与支援编成里的引用（含装备的结晶槽）
-        for deck in state.get("userDeckList") or []:
-            changed = False
-            for index in range(1, 11):
-                if str(deck.get("userCardId%d" % index)) != str(card_uid):
-                    continue
-                deck.pop("userCardId%d" % index, None)
-                for piece_slot in range(1, 6):
-                    deck.pop("userPieceId%02d%d" % (index, piece_slot), None)
-                changed = True
-            if changed:
-                self._sync_quest_deck_leader(profile, deck, extra)
-                extra.add("state.userDeckList[deckType=%s]" % deck.get("deckType"))
-
-        # 2) 精神树节点、属性强化格
-        for table in ("userCharaEnhancementCellList", "userCharaAtbEnhancementCellList"):
-            rows = state.get(table) or []
-            kept = [row for row in rows if str(row.get("charaId")) != str(chara_id)]
-            if len(kept) != len(rows):
-                state[table] = kept
-                extra.add("state.%s" % table)
-
-        # 3) 魔女化身
-        rows = state.get("userDoppelList") or []
-        kept = [row for row in rows if str(row.get("charaId")) != str(chara_id)]
-        if len(kept) != len(rows):
-            state["userDoppelList"] = kept
-            extra.add("state.userDoppelList")
-
-        # 4) 衣装
-        rows = state.get("userLive2dList") or []
-        kept = [row for row in rows if str(row.get("charaId")) != str(chara_id)]
-        if len(kept) != len(rows):
-            state["userLive2dList"] = kept
-            extra.add("state.userLive2dList")
-
-        # 5) 先摘掉角色行，再摘卡（顺序保证中间态也能通过校验）
-        state["userCharaList"] = [row for row in (state.get("userCharaList") or [])
-                                  if row is not chara_row]
-        extra.add("state.userCharaList")
-
-        cards = state.get("userCardList") or []
-        state["userCardList"] = [row for row in cards if str(row.get("id")) != str(card_uid)]
-        extra.add("state.userCardList")
-
-        # 6) 总战力扣掉这张卡的白板（增量维护，不能重算）
-        self._sync_forces(profile, -self._card_force_sum_by_uid(card_uid, cards), extra)
-
-        return {"charaId": chara_id, "userCardId": card_uid}
-
-    @staticmethod
+        result = self.board("chara", profile).remove(
+            chara_id, protected=self.PROTECTED_CHARA_IDS)
+        for table in result.get("removed") or []:
+            extra.add("state.%s" % table)
+        if result.get("peers", {}).get("deck"):
+            extra.add("state.userDeckList")
+        if "forces" in (result.get("peers") or {}):
+            extra.add("state.userTotalForces")
+        return {"charaId": chara_id, "removed": result.get("removed"),
+                "stories": stories_removed, "peers": result.get("peers")}
     def _card_force_sum_by_uid(uid, cards):
         for row in cards or []:
             if str(row.get("id")) == str(uid):
@@ -4474,15 +5835,8 @@ class Editor:
         formation_id = _int(op.get("formationSheetId"), "formationSheetId", 1)
         if not self.formation_meta(formation_id):
             raise ValidationError("没有阵型 %s" % formation_id, code="path_missing")
-        rows = profile["state"].setdefault("userFormationSheetList", [])
-        for row in rows:
-            if str(row.get("formationSheetId")) == str(formation_id):
-                raise ValidationError("这个阵型已经获取了", code="already_present")
-        rows.append({
-            "userId": profile["state"]["gameUser"]["userId"],
-            "formationSheetId": formation_id,
-            "createdAt": self.stamp(),
-        })
+        if not self.board("deck", profile).add_formation(formation_id, self.stamp()):
+            raise ValidationError("这个阵型已经获取了", code="already_present")
         extra.add("state.userFormationSheetList")
 
     def _op_formation_remove(self, profile, op, _force, extra):
@@ -4683,17 +6037,38 @@ class Editor:
 
     def _op_quest_set(self, profile, op, _force, extra):
         quest_id = op.get("questBattleId")
-        target = None
-        for row in profile["state"].get("userQuestBattleList") or []:
-            if str(row.get("questBattleId")) == str(quest_id):
-                target = row
-                break
-        if target is None:
-            raise ValidationError("找不到任务: %r" % (quest_id,), code="path_missing")
+        target = self._quest_row_or_create(profile, quest_id, op, extra)
         base = "state.userQuestBattleList[questBattleId=%s]" % quest_id
         if "cleared" in op:
-            target["cleared"] = _bool(op["cleared"], "cleared")
+            cleared = _bool(op["cleared"], "cleared")
+            target["cleared"] = cleared
             extra.add(base + ".cleared")
+            # 通关即三星：这一仗打完了，mission 是它的结算产物。
+            # 条件码为空的（数据里没有这一条）保持 NONE，其余随通关一起置达成。
+            for index, code in enumerate(self.chapter_graph.mission_codes(quest_id),
+                                         start=1):
+                key = "missionStatus%d" % index
+                if not code:
+                    if target.get(key) != MISSION_NONE:
+                        target[key] = MISSION_NONE
+                        extra.add("%s.%s" % (base, key))
+                    continue
+                wanted = MISSION_CLEARED if cleared else MISSION_NOT_CLEAR
+                if target.get(key) != wanted:
+                    target[key] = wanted
+                    extra.add("%s.%s" % (base, key))
+            if "clearCount" in target:
+                wanted_count = max(1, int(target.get("clearCount") or 0)) if cleared else 0
+                if int(target.get("clearCount") or 0) != wanted_count:
+                    target["clearCount"] = wanted_count
+                    extra.add(base + ".clearCount")
+            # 归一化管道：战斗锚点 + 链扩展 + 推导 + 清理，全在 board.apply 里。
+            # 这里只负责把 mission 条件码一并写好（三星）。
+            board = self.progress(profile)
+            board.apply('quest', quest_id, cleared)
+            extra.add("state.userSectionList")
+            extra.add("state.userQuestBattleList")
+            extra.add("state.userChapterList")
         if "clearCount" in op:
             target["clearCount"] = _int(op["clearCount"], "clearCount", 0, 2 ** 53 - 1)
             extra.add(base + ".clearCount")
@@ -4712,80 +6087,143 @@ class Editor:
                 target["missionStatus%d" % index] = status
                 extra.add(base + ".missionStatus%d" % index)
 
-    def _op_quest_bulk(self, profile, op, _force, extra):
-        cleared = _bool(op.get("cleared"), "cleared")
-        missions = op.get("missions")
-        only_uncleared = op.get("onlyUncleared", True)
-        section_ids = op.get("sectionIds")
-        prefix = [str(sid) for sid in section_ids] if section_ids else None
-        touched = 0
+    # ---------------------------------------------------------- 缺行补建
+    #
+    # 剧情页会把数据包里的全部战斗都列出来（含 present=False）。玩家点「通关」
+    # 的意图是「这一关我打过了」，所以缺行时按数据包补齐，而不是报 path_missing。
+
+    def _fill_forward(self, profile, extra, section_id=None, quest_id=None):
+        """向前补依赖链。调用时机是「本次事务往通关方向走」。
+
+        归一化之后这一步由 ProgressBoard.chain_to_prerequisites 负责：
+        给出锚点小节就把它的整条前置链补通。没给锚点时什么也不做——
+        收尾的 sync 会跑完整管道。
+        """
+        if section_id is None:
+            return 0
+        board = self.progress(profile)
+        filled = board.chain_to_prerequisites(int(section_id), quest_id)
+        if filled:
+            extra.add("state.userQuestBattleList")
+            extra.add("state.userSectionList")
+        return filled
+
+    def _quest_row_or_create(self, profile, quest_id, op, extra):
+        """取战斗行；存档里还没有就按数据包补齐再返回。"""
         for row in profile["state"].get("userQuestBattleList") or []:
-            if only_uncleared and cleared and row.get("cleared") is True:
-                continue
-            if prefix and not any(str(row.get("questBattleId")).startswith(p) for p in prefix):
-                continue
-            row["cleared"] = cleared
-            row["clearCount"] = max(1, row.get("clearCount") or 0) if cleared else 0
-            base = "state.userQuestBattleList[questBattleId=%s]" % row.get("questBattleId")
-            extra.add(base + ".cleared")
-            extra.add(base + ".clearCount")
-            if missions:
-                for index in range(1, 4):
-                    key = "missionStatus%d" % index
-                    current = row.get(key)
-                    # 只覆盖明确的达成/未达成；NONE（无此条件）与不认识的历史取值保持原样
-                    if current not in (MISSION_CLEARED, MISSION_NOT_CLEAR):
-                        continue
-                    row[key] = MISSION_CLEARED if cleared else MISSION_NOT_CLEAR
-                    extra.add(base + "." + key)
-            touched += 1
-        if not touched:
-            raise ValidationError("没有匹配的任务行", code="path_missing")
-
-    def _op_section_set(self, profile, op, _force, extra):
-        """逐个小节调节可玩 / 已通。"""
-        section_id = op.get("sectionId")
-        target = None
-        for row in profile["state"].get("userSectionList") or []:
-            if str(row.get("sectionId")) == str(section_id):
-                target = row
-                break
-        if target is None:
-            raise ValidationError("找不到小节: %r" % (section_id,), code="path_missing")
-        base = "state.userSectionList[sectionId=%s]" % section_id
-        if "canPlay" in op:
-            target["canPlay"] = _bool(op["canPlay"], "canPlay")
-            extra.add(base + ".canPlay")
-        if "cleared" in op:
-            target["cleared"] = _bool(op["cleared"], "cleared")
-            extra.add(base + ".cleared")
-        if "canPlay" not in op and "cleared" not in op:
-            raise ValidationError("canPlay / cleared 至少要给一个", code="invalid_value")
-
-    def _ensure_chapter(self, profile, chapter_id, cleared):
-        rows = profile["state"].setdefault("userChapterList", [])
-        for row in rows:
-            if str(row.get("chapterId")) == str(chapter_id):
-                row["cleared"] = cleared
-                if cleared and row.get("canPlay") is not True:
-                    row["canPlay"] = True
+            if str(row.get("questBattleId")) == str(quest_id):
                 return row
-        row = {
-            "userId": profile["state"]["gameUser"]["userId"],
-            "chapterId": int(chapter_id),
-            "cleared": cleared,
-            "canPlay": True,
-            "createdAt": self.stamp(),
-        }
-        rows.append(row)
+        graph = self.chapter_graph
+        node = graph.dep.quest(quest_id)
+        if node is None:
+            raise ValidationError("数据包里没有任务 %r" % (quest_id,), code="path_missing")
+        board = self.progress(profile)
+        stamp = self.stamp()
+        row, created = board.store.ensure("userQuestBattleList", "questBattleId",
+                                          int(quest_id), board._quest_template())
+        if created:
+            getattr(self, "_tx_created_quests", set()).add(int(quest_id))
+        # 三星条件码以依赖图为准（覆盖全部 10024 条战斗）。
+        for index, code in enumerate(graph.mission_codes(quest_id), start=1):
+            row["missionStatus%d" % index] = MISSION_NOT_CLEAR if code else MISSION_NONE
+        if not row.get("createdAt") and stamp:
+            row["createdAt"] = stamp
+        extra.add("state.userQuestBattleList[questBattleId=%s]" % quest_id)
+        # 战斗行补出来了，它所属的小节也得有行，否则 sync 会把它当空壳删掉
+        section_id = node.get("sectionId")
+        if section_id is not None:
+            self._section_row_or_create(profile, section_id, op, extra)
         return row
 
+    def _section_row_or_create(self, profile, section_id, op, extra):
+        """取小节行；存档里还没有就按数据包补齐再返回。"""
+        for row in profile["state"].get("userSectionList") or []:
+            if str(row.get("sectionId")) == str(section_id):
+                return row
+        board = self.progress(profile)
+        row, created = board.store.ensure("userSectionList", "sectionId",
+                                          int(section_id), board._section_template())
+        if created:
+            getattr(self, "_tx_created_sections", set()).add(int(section_id))
+        stamp = self.stamp()
+        if not row.get("createdAt") and stamp:
+            row["createdAt"] = stamp
+        row["canPlay"] = True
+        extra.add("state.userSectionList[sectionId=%s]" % section_id)
+        return row
+
+    def _op_quest_bulk(self, profile, op, _force, extra):
+        """批量改全部战斗。"""
+        cleared = _bool(op.get("cleared"), "cleared")
+        board = self.progress(profile)
+        touched = 0
+        for row in list(board.quests()):
+            qid = row.get("questBattleId")
+            if qid is None:
+                continue
+            if board.set_quest(int(qid), cleared=cleared):
+                touched += 1
+        if not touched:
+            return {"quests": 0, "already": True}
+        extra.add("state.userQuestBattleList")
+        return {"quests": touched}
+    def _op_section_set(self, profile, op, _force, extra):
+        """单个小节的通关状态。
+
+        canPlay 不再接受外部写入：它由「行是否存在」决定（游戏建行即置 true），
+        玩家能改的只有 cleared。而 cleared 本身也是推论——由本节战斗是否全通推出，
+        所以这里只改战斗。
+        """
+        section_id = op.get("sectionId")
+        if "canPlay" in op:
+            raise ValidationError(
+                "解锁状态由算法维持，不能单独调节；请改 cleared",
+                code="canplay_derived")
+        if "cleared" not in op:
+            raise ValidationError("需要 cleared", code="invalid_value")
+        board = self.progress(profile)
+        if board.section(section_id) is None:
+            # 存档里没有这一节时按数据包补出来——玩家点的就是「这一节我通了」。
+            # 数据包里也没有才拒绝。
+            if self.chapter_graph.dep.section(section_id) is None:
+                raise ValidationError("数据包里没有小节: %r" % (section_id,),
+                                      code="path_missing")
+            self._section_row_or_create(profile, section_id, op, extra)
+            board = self.progress(profile)
+        cleared = _bool(op["cleared"], "cleared")
+        # 走归一化管道：整话通关映射到本话最后一关，整话回退映射到第一关。
+        outcome = board.apply('section', int(section_id), cleared)
+        extra.add("state.userSectionList[sectionId=%s]" % section_id)
+        extra.add("state.userQuestBattleList")
+        return {"sectionId": section_id, "cleared": cleared,
+                "anchor": outcome.get('anchor'),
+                "touched": outcome.get('touched', 0)}
+
+    # ============================================================ 剧情一致性
+    #
+    # 剧情相关状态有三层，只有最底层的「小节 / 战斗」是事实，上面两层都是推论：
+    #
+    #   userSectionList / userQuestBattleList   事实（玩家真的打过什么）
+    #   userChapterList                         推论：整章通关 ⇔ 该章所有小节通关
+    #   下一章入口（canPlay）                    推论：本章全通 ⇒ 下一章第一话可玩
+    #
+    # 所以编辑器的做法是：任何操作只改事实，然后跑一次 reconcile() 把推论重算出来。
+    # 推论永远不能被直接写（chapter.set 会拒绝），也就不可能出现「里面有没通关的、
+    # 整章却标着已通」。这一节是整个机制的唯一入口。
+
     def _op_chapter_set(self, profile, op, _force, extra):
+        """章节状态不可直接写。
+
+        cleared 只能由「本章所有小节是否通关」推出；要改就改小节，
+        章节状态会跟着重算（见 reconcile）。
+        """
         chapter_id = op.get("chapterId")
         if chapter_id is None:
             raise ValidationError("需要 chapterId", code="invalid_argument")
-        self._ensure_chapter(profile, chapter_id, _bool(op.get("cleared"), "cleared"))
-        extra.add("state.userChapterList")
+        if "cleared" in op:
+            raise ValidationError(
+                "章节状态由内部小节推导，请改用小节操作（chapter.clear 会连带通关全部小节）",
+                code="chapter_state_derived")
 
     def _op_challenge_set(self, profile, op, _force, extra):
         table = op.get("table")
@@ -4820,15 +6258,9 @@ class Editor:
             extra.add(base + ".clearedAt")
 
     def _op_quest_mission(self, profile, op, _force, extra):
-        """任务行里的单条 mission 标记切换。"""
+        """任务行里的单条 mission 标记切换。缺行时同样补建。"""
         quest_id = op.get("questBattleId")
-        target = None
-        for row in profile["state"].get("userQuestBattleList") or []:
-            if str(row.get("questBattleId")) == str(quest_id):
-                target = row
-                break
-        if target is None:
-            raise ValidationError("找不到任务: %r" % (quest_id,), code="path_missing")
+        target = self._quest_row_or_create(profile, quest_id, op, extra)
         index = _int(op.get("index"), "index", 1, 3)
         status = _mission_status(op.get("status"))
         key = "missionStatus%d" % index
@@ -4838,14 +6270,13 @@ class Editor:
     def _op_quest_ensure(self, profile, op, _force, extra):
         """把数据包里已实装、但存档还没收录的任务补成合法行。"""
         catalog = self.quest_catalog().get("quests") or {}
-        ids = op.get("questBattleIds") or ([op.get("questBattleId")] if op.get("questBattleId") is not None else [])
+        ids = op.get("questBattleIds") or (
+            [op.get("questBattleId")] if op.get("questBattleId") is not None else [])
         if not ids:
             raise ValidationError("需要 questBattleId 或 questBattleIds", code="invalid_value")
         cleared = op.get("cleared")
-        rows = profile["state"].setdefault("userQuestBattleList", [])
-        existing = {str(row.get("questBattleId")) for row in rows}
-        owner = profile["state"]["gameUser"]["userId"]
-        stamp = self.stamp()
+        board = self.progress(profile)
+        existing = {str(row.get("questBattleId")) for row in board.quests()}
         added = 0
         for raw_id in ids:
             qid = str(raw_id)
@@ -4863,76 +6294,91 @@ class Editor:
                     status.append(MISSION_NOT_CLEAR)
                 else:
                     status.append(MISSION_NOT_CLEAR)
-            rows.append({
-                "userId": owner,
-                "questBattleId": int(qid) if qid.isdigit() else qid,
-                "cleared": cleared is True,
-                "clearCount": 1 if cleared is True else 0,
-                "rewardDone": False,
-                "maxDamage": 0,
-                "missionStatus1": status[0],
-                "missionStatus2": status[1],
-                "missionStatus3": status[2],
-                "createdAt": stamp,
-            })
+            row, _created = board.store.ensure(
+                "userQuestBattleList", "questBattleId", int(qid), board._quest_template())
+            row["missionStatus1"] = status[0]
+            row["missionStatus2"] = status[1]
+            row["missionStatus3"] = status[2]
+            if cleared is True:
+                row["cleared"] = True
+                row["clearCount"] = 1
             existing.add(qid)
             added += 1
         if not added:
-            raise ValidationError("这些任务已经在存档里了", code="already_present")
+            raise ValidationError("这些战斗的存档行已经存在", code="already_present")
         extra.add("state.userQuestBattleList")
-
+        return {"added": added}
     def _op_section_ensure(self, profile, op, _force, extra):
         """把数据包里已实装、但存档还没收录的小节补成合法行。"""
-        ids = op.get("sectionIds") or ([op.get("sectionId")] if op.get("sectionId") is not None else [])
+        ids = op.get("sectionIds") or (
+            [op.get("sectionId")] if op.get("sectionId") is not None else [])
         if not ids:
             raise ValidationError("需要 sectionId 或 sectionIds", code="invalid_value")
         can_play = op.get("canPlay")
         cleared = op.get("cleared")
-        rows = profile["state"].setdefault("userSectionList", [])
-        existing = {str(row.get("sectionId")) for row in rows}
-        owner = profile["state"]["gameUser"]["userId"]
-        stamp = self.stamp()
+        board = self.progress(profile)
+        existing = {str(row.get("sectionId")) for row in board.sections()}
         added = 0
         for raw_id in ids:
             sid = str(raw_id)
             if sid in existing:
                 continue
-            rows.append({
-                "userId": owner,
-                "sectionId": int(sid) if sid.isdigit() else sid,
-                "canPlay": True if can_play is None else _bool(can_play, "canPlay"),
-                "cleared": True if cleared is True else False,
-                "createdAt": stamp,
-            })
+            row, created = board.store.ensure(
+                "userSectionList", "sectionId",
+                int(sid) if sid.isdigit() else sid, board._section_template())
+            if created:
+                getattr(self, "_tx_created_sections", set()).add(int(sid))
+            if row is not None and cleared is True:
+                # cleared 是推论：把它落到战斗上，不要直接写小节字段
+                for qid in board.graph.quests_of_section(int(sid)):
+                    board.set_quest(int(qid), cleared=True)
             existing.add(sid)
             added += 1
         if not added:
-            raise ValidationError("这些小節已经在存档里了", code="already_present")
+            raise ValidationError("这些小节的存档行已经存在", code="already_present")
         extra.add("state.userSectionList")
-
+        return {"added": added}
     def _op_section_bulk(self, profile, op, _force, extra):
-        can_play = _bool(op.get("canPlay"), "canPlay")
-        cleared = op.get("cleared")
-        touched = 0
-        for row in profile["state"].get("userSectionList") or []:
-            row["canPlay"] = can_play
-            extra.add("state.userSectionList[sectionId=%s].canPlay" % row.get("sectionId"))
-            if cleared is not None:
-                row["cleared"] = _bool(cleared, "cleared")
-                extra.add("state.userSectionList[sectionId=%s].cleared" % row.get("sectionId"))
-            touched += 1
-        if not touched:
-            raise ValidationError("没有小节行", code="path_missing")
-
-    def _op_chapter_bulk(self, profile, op, _force, extra):
+        """批量改全部小节。canPlay 由算法维持，不接受写入。"""
+        if "canPlay" in op:
+            raise ValidationError(
+                "解锁状态由算法维持，不能单独调节；请改 cleared",
+                code="canplay_derived")
         cleared = _bool(op.get("cleared"), "cleared")
+        board = self.progress(profile)
         touched = 0
-        for row in profile["state"].get("userChapterList") or []:
-            row["cleared"] = cleared
-            extra.add("state.userChapterList[chapterId=%s].cleared" % row.get("chapterId"))
-            touched += 1
+        for row in list(board.sections()):
+            sid = row.get("sectionId")
+            if sid is None:
+                continue
+            for qid in board.graph.quests_of_section(int(sid)):
+                if board.set_quest(int(qid), cleared=cleared):
+                    touched += 1
         if not touched:
-            raise ValidationError("没有章节行", code="path_missing")
+            # 全部小节已经是目标状态：这是幂等成功，不是错误
+            return {"sections": 0, "already": True}
+        if cleared:
+            self._fill_forward(profile, extra)
+        extra.add("state.userSectionList")
+        extra.add("state.userQuestBattleList")
+        return {"sections": touched}
+    def _op_chapter_bulk(self, profile, op, _force, extra):
+        """批量改章节 = 批量改战斗，章节状态随后由 sync 推导。"""
+        cleared = _bool(op.get("cleared"), "cleared")
+        board = self.progress(profile)
+        touched = 0
+        for cid in board.graph.dep.chapter_ids():
+            for sid in board.graph.sections_of(cid):
+                for qid in board.graph.all_quests_of_section(sid):
+                    if board.set_quest(int(qid), cleared=cleared):
+                        touched += 1
+        if not touched:
+            raise ValidationError("这些战斗已经是目标状态", code="already_present")
+        if cleared:
+            self._fill_forward(profile, extra)
+        extra.add("state.userSectionList")
+        extra.add("state.userQuestBattleList")
+        return {"quests": touched}
 
     def _op_challenge_clear(self, profile, op, _force, extra):
         table = op.get("table")

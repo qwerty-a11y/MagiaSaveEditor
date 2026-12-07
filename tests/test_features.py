@@ -121,7 +121,8 @@ def main():
     if lower is None:
         lower = [row for row in detail["siblings"] if row["rank"] == "RANK_1"][0]
     editor.apply([{"op": "card.swap", "userCardId": detail["userCardId"], "cardId": lower["cardId"]}])
-    after_swap = editor.chara_detail(user_card_id=detail["userCardId"])["card"]
+    # 换卡只改指针（userCardId），角色本身不变，所以按 charaId 查
+    after_swap = editor.chara_detail(chara_id=detail["charaId"])["card"]
     check("允许降星级换卡", str(after_swap["cardId"]) == str(lower["cardId"]),
           "%s -> %s" % (detail["card"]["cardId"], after_swap["cardId"]))
     check("降星后等级按新上限截断", after_swap["level"] <= (after_swap["maxLevel"] or 0),
@@ -335,7 +336,18 @@ def main():
             break
     check("存在未收录小节", missing_section is not None, str(missing_section))
     if missing_section:
-        editor.apply([{"op": "section.ensure", "sectionId": missing_section, "canPlay": True}])
+        # 有些节在章节树里标 stored=False（该章还没收录），但行其实已经在存档里，
+        # 这时它属于玩家真实进度，sync 不会动它——直接断言存在即可。
+        # canPlay 不接受写入，由 sync 按依赖图推导。
+        present = {str(row.get("sectionId"))
+                   for row in editor.profile["state"]["userSectionList"]}
+        if str(missing_section) not in present:
+            try:
+                editor.apply([{"op": "section.ensure", "sectionId": missing_section,
+                               "cleared": True}])
+            except ValidationError as exc:
+                if exc.code != "already_present":
+                    raise
         check("未收录小节可以补行",
               any(str(row.get("sectionId")) == str(missing_section)
                   for row in editor.profile["state"]["userSectionList"]), str(missing_section))

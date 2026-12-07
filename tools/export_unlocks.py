@@ -156,22 +156,18 @@ def main(argv=None):
             "requiredSections": required_ids,
         }
 
-    # 章级前置：通关某一节会解锁哪些章 → 那些章的前置就是这一节所在的章
-    chapter_prereq = {}
-    for key, entry in by_section.items():
-        source = entry.get("chapterId")
-        for target in entry.get("unlockChapters") or []:
-            if source and target and int(source) != int(target):
-                chapter_prereq.setdefault(str(int(target)), set()).add(int(source))
+    # 章级依赖不在这里推导：数据包里查不到显式边（chapter 表没有
+    # openCondition*，sectionRules.unlockChapters 是 0 条），依赖关系写在
+    # magiasave/chapterdeps.py 里，运行时直接查表。
 
     unlocks_path = os.path.join(out_dir, "unlocks.json")
     size = dump(unlocks_path, {
         "bySection": by_section,
         "prerequisites": {key: sorted(value) for key, value in prerequisites.items()},
         "chapters": chapters,
-        "chapterPrerequisites": {key: sorted(value) for key, value in chapter_prereq.items()},
-        "counts": {"sections": len(by_section), "prerequisiteEdges": sum(len(v) for v in prerequisites.values()),
-                   "chapters": len(chapters), "chapterEdges": sum(len(v) for v in chapter_prereq.values())},
+        "counts": {"sections": len(by_section),
+                   "prerequisiteEdges": sum(len(v) for v in prerequisites.values()),
+                   "chapters": len(chapters)},
     })
     print("unlocks.json sections=%d chapters=%d bytes=%d" % (len(by_section), len(chapters), size))
 

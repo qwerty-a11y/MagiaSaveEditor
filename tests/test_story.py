@@ -117,13 +117,43 @@ def main():
                                         "sectionId": first["sectionId"], "cleared": True}]),
                  "story_owner_mismatch")
 
+    # ---- 衣装剧情与「是否拥有该衣装」绑定
     costume_story = stories["costume"][0]
-    editor.apply([{"op": "story.set", "charaId": CHARA, "sectionId": costume_story["sectionId"],
-                   "cleared": True}])
+    locked = [row for row in stories["costume"] if not row["open"]]
+    check("存在未拥有衣装的剧情段", bool(locked), "%d 段" % len(locked))
+    expect_error("未拥有衣装不能改它的剧情",
+                 lambda: editor.apply([{"op": "story.set", "charaId": CHARA,
+                                        "sectionId": locked[0]["sectionId"],
+                                        "cleared": True}]),
+                 "story_locked")
+    check("缺的条件被明确列出",
+          any(item["kind"] == "costume" for item in locked[0]["requirements"]),
+          str(locked[0]["requirements"]))
+
+    # 补上衣装之后就能改
+    need_live2d = next(item["need"] for item in locked[0]["requirements"]
+                       if item["kind"] == "costume")
+    editor.apply([{"op": "costume.add", "charaId": CHARA, "live2dId": need_live2d}])
+    refreshed = next(row for row in editor.stories_view(CHARA)["costume"]
+                     if row["sectionId"] == locked[0]["sectionId"])
+    check("补上衣装后变为可编辑", refreshed["open"] is True,
+          str(refreshed["requirements"]))
+    editor.apply([{"op": "story.set", "charaId": CHARA,
+                   "sectionId": locked[0]["sectionId"], "cleared": True}])
     after_costume = next(row for row in editor.stories_view(CHARA)["costume"]
-                         if row["sectionId"] == costume_story["sectionId"])
-    check("衣装剧情同样可以整段通关", after_costume["cleared"] is True,
-          "%s · %s" % (costume_story["sectionId"], costume_story["title"]))
+                         if row["sectionId"] == locked[0]["sectionId"])
+    check("衣装剧情可以整段通关", after_costume["cleared"] is True,
+          "%s · %s" % (locked[0]["sectionId"], locked[0]["title"]))
+
+    # ---- 删衣装时剧情跟着回退并删行
+    # 先确保没穿着它（穿着时不允许取消获取）
+    if editor.costumes_view(CHARA)["current"] == need_live2d:
+        editor.apply([{"op": "costume.equip", "charaId": CHARA, "live2dId": "00"}])
+    editor.apply([{"op": "costume.remove", "charaId": CHARA, "live2dId": need_live2d}])
+    gone = next(row for row in editor.stories_view(CHARA)["costume"]
+                if row["sectionId"] == locked[0]["sectionId"])
+    check("删衣装后剧情行被清掉", gone["present"] is False, str(gone["present"]))
+    check("删衣装后剧情不再通关", gone["cleared"] is False, str(gone["cleared"]))
 
     # ---- 魔女化身开关
     doppel = editor.doppel_view(CHARA)

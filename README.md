@@ -350,7 +350,8 @@ piece.setAllLevels / piece.add / piece.delete   # 可重复添加同一 pieceId�
 quest.set / quest.bulk / quest.mission   任务通关状态与 3 个任务标记（逐条）
 quest.ensure / section.ensure            为数据包里未收录的剧情补出合法行
 section.set / section.bulk              小节可玩 / 已通（逐条 + 批量）
-chapter.set / chapter.bulk              章节已通（逐条 + 批量）
+chapter.clear                           整章通关 / 回退（只改本章小节）
+chapter.bulk                            全部章节通关 / 回退（= 批量改小节）
 challenge.set / challenge.clear          挑战达成次数（逐条 + 批量）
 spirit.open / spirit.close               精神树节点开关（自动补前置链 / all=true 清空）
 attribute.open / attribute.close         属性强化格开关（all=true 开当前突破可用格）
@@ -359,6 +360,14 @@ awake.slot                              觉醒槽位单格或全部填充 custom
 story.set                               整段剧情通关 / 回退（连带段内任务）
 costume.add / costume.remove / costume.equip   衣装获取状态与当前穿着
 doppel.set                              魔女化身解锁 / 取消解锁（写 userDoppelList）
+event.clear / event.reset               整个活动通关 / 重置（scope=all|sections|quests，可带 group）
+                                        clear 默认连带：rewardDone（首通奖励已领）
+                                        + missions（三条约任务达成）+ challenges（活动任务）
+event.groupSet                          活动内的一个分组通关 / 重置（分组名取自游戏数据）
+event.sectionSet                        单个剧情小节的通关 / 可挑战状态
+event.questSet                          单个战斗：通关 / 通关次数 / 首通奖励 / 3 个任务条件
+event.challengeSet                      活动任务（博物馆 / scene0）的达成次数与目标次数
+arena.set                               竞技场积分 / 连胜 / 剩余场次（两表同步，段位只读）
 gacha.set / capacity.set
 raw.set / raw.delete           任意路径，但类型必须与原值一致
 ```
@@ -367,6 +376,101 @@ raw.set / raw.delete           任意路径，但类型必须与原值一致
 `state.userQuestBattleList[questBattleId=10110151].cleared`。
 
 身份字段（`state.user.id` 等）默认拒绝；白名单外的字段一律不允许变化。
+
+## 章节状态：由小节推导，不单独存
+
+```
+整章「已通关」  ⇔  该章所有小节都已通关
+```
+
+剧情状态分三层，只有最底层是事实，上面两层都是推论：
+
+```
+userSectionList / userQuestBattleList   事实：玩家真的打过什么
+userChapterList                         推论：整章通关 ⇔ 该章所有小节通关
+下一章入口（canPlay）                    推论：本章全通 ⇒ 下一章第一话可玩
+```
+
+推论层由 **`Editor.reconcile()` 一个函数**统一重算，调用点只有 `apply()` 收尾一处。
+任何操作只改事实，所以不会出现「里面有没通关的、整章却标着已通」。`reconcile()` 一次做完五件事：
+
+| 步骤 | 内容 |
+|---|---|
+| 1 | 章节 `cleared` = 该章所有小节是否通关（只写原有的键，不凭空造字段） |
+| 2 | 收集所有该打开的入口再统一落地（一章有多个后继时不会互相关闭） |
+| 3 | 收回「因本章全通才开出来」的入口（原本就可玩/已打过的保持不动） |
+| 4 | 已通关的小节一律 `canPlay` |
+| 5 | 删掉本会话补出来的空壳行（小节/战斗/章节三类），让「通关→回退」逐字节还原 |
+
+`*.ensure` 显式补行补出来的行是玩家要的，提交后并入会话基线，不会被清理。
+
+外面看到的四条约束：
+
+| 规则 | 实现 |
+|---|---|
+| 章节状态不可直接写 | `chapter.set` 一律拒绝（`chapter_state_derived`） |
+| 整章解锁已移除 | `chapter.unlock` 一律拒绝（`unlock_removed`） |
+| 解锁必须由前置通关推出 | 本章全部通关时，把下一章**第一话**置 `canPlay`，整章不标已通 |
+| 整章操作只改本章 | `chapter.clear` 不再顺手改前置章的小节 |
+
+四件事都做了双向验证：通关 → 章节自动变已通；取消一节 → 自动回退；补回来 → 再次已通；
+前置章通关 → 下一章入口打开、章节仍为未通；前置章回退 → 入口收回。
+「整章通关 → 整章回退」能逐字节还原（`dirty` 回到 `false`）。
+
+## 活动（剧情 / 战斗完成状态）
+
+存档里 181 个活动只有 8 个留下记录，其余必须靠数据包枚举。编辑器不做推测，
+每个族都按数据文件自带的字段分组，顺序与游戏内一致：
+
+| 族 | 数量 | 分组依据 | 分组名 |
+|---|---|---|---|
+| 每日塔 | 93 | `section.parameter` | 剧情 / 挑战 / 高难度挑战 / 百祸挑战 |
+| 养成活动 | 31 | `section.parameter` | 强化副本 / 事件副本 / 剧情副本 / 特级副本 / EX 挑战副本 |
+| 集团战 | 24 | `stageLists` / `difficultyList` | NORMAL / HARD / EXTRA（或各期难度值） |
+| 竞技场 | 19 | 两张状态表 + 每期排名赛 | 自由排名 / 排名赛 / 连胜 / 剩余场次，全部可就地改 |
+| 歼灭战 | 6 | `difficultyList` | EASY / NORMAL / HARD / CHALLENGE / EX CHALLENGE（各 5 关） |
+| 魔女战 | 2 | `localConfig` 关卡类型 | 普通 / 精英 / 挑战 |
+| 分支活动 | 1 | `parts[].name` | １部 / ２部 |
+| 博物馆 | 1 | `REG_ACC` 小节 + 活动任务 | 记忆关卡 5 节 125 层 + 25 条任务 |
+| 活动塔 / 明日之柱 / 瓦尔普吉斯 | 3 | 单节多关 | 按章节标题 |
+| scene0 | 1 | 活动任务 | 6 条任务（记在限时挑战表） |
+
+命名全部来自游戏数据：战斗名取 `native.scenario.titleExtend`（“剧情 1” “挑战 3” “1日目 1話”）
+或记录自带的 `title`（“强化副本 1”），界面不再出现裸编号；内部 ID 降为灰色小字。
+任务条件文案取自 MCATBIN1 的 `missionMaster1..3.description`，三个标记因此显示为
+“达成 / 未达成 / 无此条件”而不是 `CLEARED / NON_CLEAR / NONE`。
+
+数据来源是两条导出链，运行时都不读数据包：
+
+    # 1) MCATBIN1 → 小节标题 / 战斗难度 / 任务条件（3.8 MB）
+    python tools/export_quest_meta.py --full-catalog path/to/catalog.json
+
+    # 2) 1.7.4 数据包逐域提取 → 活动目录（651 KB）
+    python tools/build_event_catalog.py --source path/to/MAGIA-1.7.4-...-source-xxxx.zip
+
+非线性分支活动保留剧情树坐标（「分支点 (2,1) · 分歧」），分部与分支标记都在界面上。
+
+**竞技场**的状态横跨两张表，服务端两处都读（`offline/src/arena.js` 与 `arena-progress.js`）：
+
+| 位置 | 字段 |
+|---|---|
+| `state.userArenaBattle` | `freeRankArenaPoint` `rankingArenaPoint` `currentRankingTotalBattleCount` `currentRankMatchTotalBattleCount` |
+| `state.gameUser` | 两个积分的镜像 + `numberOfFreeRankConsecutiveWins` `numberOfFreeRankTotalWins` `remainBattleCountOfRanking` `remainReloadCountOfRanking` `eventArenaMissionPoint` `numberOfEventArenaMissionConsecutiveWins` |
+
+写积分时两处一起写，否则游戏读到的还是旧值。段位 `currentFreeRankClassType` 由积分推算，只读。
+
+**一键通关连带处理三个状态**，缺一个游戏里就会自相矛盾：
+
+| 字段 | 含义 | 通关时 | 重置时 |
+|---|---|---|---|
+| `userQuestBattleList.rewardDone` | 首通奖励已领 | 置 `true` | 还原成打开存档时的值 |
+| `missionStatus1..3` | 三条约任务条件 | 有条件的置 `CLEARED`，无条件保持 `NONE` | 还原 |
+| 挑战表 `clearedCount` / `clearedAt` / `receivedAt` | 活动任务达成与领取 | 补到定义的目标次数并写两个时间戳 | 还原，或删掉本会话补出的整行 |
+
+重置走「会话快照」比对：`Editor` 打开时的状态留一份，重置后逐字段还原、本会话补出的行整行删除，
+所以「通关 → 重置」能逐字节回到原样（`dirty` 回到 `false`，11 个活动族实测差异 0 处）。
+排名赛每期状态在 `profile.localArenaRanking.periods[eventId]`（不存在 = 该期没打），战报在
+`profile.arenaHistory` / `arenaMatch` / `arenaLastOpponent`。
 
 ## 验证
 
@@ -377,6 +481,8 @@ python tests/test_features.py    # 六条需求回归
 python tests/test_advanced.py    # 精神树 / 属性强化 / 觉醒
 python tests/test_story.py       # 剧情 / 衣装
 python tests/test_piece_deck.py  # 结晶筛选 / 详情 / 队伍
+python tests/test_events.py      # 活动分组 / 单项编辑
+python tests/test_chapters.py    # 章节状态推导 / 解锁规则
 node --check web/app.js
 java tools/VerifyArchive.java _work/untouched.zip    # 未改动存档：11 条目、逐字节复用
 java tools/VerifyArchive.java _work/server-out.zip   # 编辑后存档

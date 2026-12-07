@@ -1,8 +1,13 @@
 """Quest-team edits must leave a leader that the game can start a battle with."""
+import os
+import sys
 import unittest
 from types import SimpleNamespace
 
-from magiasave.model import Editor
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(HERE))
+
+from magiasave.model import Editor  # noqa: E402
 
 
 class DeckLeaderTest(unittest.TestCase):

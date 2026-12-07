@@ -330,8 +330,30 @@ details.tree summary button { margin-left: 4px; }
 .missions .mini { padding: 1px 7px; min-width: 26px; }
 button.toggle { min-width: 62px; }
 
+/* ---- 活动详情：分组内的小节 / 战斗表 ---- */
+details.tree > summary .spacer { flex: 1; }
+details.tree > summary button.mini { padding: 2px 8px; font-size: 11.5px; }
+#main details.tree table.miniTable { margin: 2px 0 8px; }
+#main details.tree table.miniTable th { font-size: 11.5px; }
+#main details.tree table.miniTable td { vertical-align: middle; }
+#main details.tree table.miniTable td input[type=number] {
+  width: 78px;
+  padding: 3px 6px;
+  font-size: 12px;
+  text-align: right;
+}
+#main details.tree table.miniTable td .small { color: var(--muted); font-size: 11px; }
+button.mini.on {
+  border-color: var(--ok);
+  color: var(--ok);
+}
+tr.doneRow td { background: rgba(180, 108, 255, .07); }
+
 /* ---- 选项卡 ---- */
 .subtabs { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 14px; }
+/* 战斗分组（普通 / 挑战 / 其他）：贴着下面的表格，留一点间距 */
+.row.tabs { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 10px; }
+.row.tabs button.mini.on { font-weight: 600; }
 .subtab {
   padding: 6px 12px; border-radius: 8px; border: 1px solid var(--line);
   background: var(--bg-2); color: var(--muted); font-size: 12.5px;
@@ -854,3 +876,265 @@ input[type=number] { -moz-appearance: textfield; appearance: textfield; }
 /* 危险操作按钮（删除角色等破坏性动作） */
 button.danger { border-color: #7a2b2b; color: #ff9a9a; }
 button.danger:hover { border-color: #ff6b6b; background: rgba(255, 107, 107, .12); }
+
+/* ---- 分支活动剧情树 ---- */
+.branchTree {
+  overflow: auto;
+  padding: 8px;
+  background: #fff;
+  border: 1px solid #dcdcdc;
+  border-radius: 6px;
+  max-height: 520px;
+}
+.branchTree svg { display: block; }
+.btEdge { stroke: #cfd6dd; stroke-width: 1.4; }
+.btEdge.done { stroke: #47a76a; stroke-width: 1.8; }
+.btGroup { cursor: pointer; }
+.btGroup:hover .btNode { stroke-width: 3; }
+.btNode { fill: #fff; stroke: #b9c2cb; stroke-width: 1.6; }
+.btNode.open { fill: #eaf4ff; stroke: #3f83d0; }
+.btNode.done { fill: #47a76a; stroke: #2f7a4d; }
+.btNode.locked { fill: #f2f3f5; stroke: #d7dade; opacity: .75; }
+.btNode.hidden { stroke-dasharray: 3 2; }
+.btBadge { font-size: 8px; fill: #8a6d1f; }
+.branchLegend {
+  display: flex; flex-wrap: wrap; gap: 12px; align-items: center;
+  margin-top: 8px; color: #667;
+}
+.branchLegend i { display: inline-block; width: 10px; height: 10px;
+  margin-right: 4px; vertical-align: -1px; border-radius: 50%; }
+.btDot.done { background: #47a76a; }
+.btDot.open { background: #eaf4ff; border: 1.6px solid #3f83d0; }
+.btDot.locked { background: #f2f3f5; border: 1.6px solid #d7dade; }
+.btDiamond { width: 9px; height: 9px; background: #fff; border: 1.6px solid #b9c2cb;
+  transform: rotate(45deg); border-radius: 0 !important; }
+.branchTree input.num { width: 84px; }
+
+
+
+/* ---- 分支活动：节点上的非 quest 依赖角标 ---- */
+button.lr-map-node.bt-need-choice::before,
+button.lr-map-node.bt-need-item::before {
+  position: absolute; right: 3px; top: 2px;
+  font-size: 8.5px; line-height: 1; padding: 1px 3px; border-radius: 4px;
+  font-weight: 700;
+}
+button.lr-map-node.bt-need-choice::before {
+  content: '选'; color: #1a1410; background: #6fc3ff;
+}
+button.lr-map-node.bt-need-item::before {
+  content: '道'; color: #1a1410; background: #ffb44d;
+}
+/* 两个都要时，道具角标往下挪，避免叠在一起 */
+button.lr-map-node.bt-need-choice.bt-need-item::before { content: '选'; }
+button.lr-map-node.bt-need-choice.bt-need-item::after {
+  content: '道'; position: absolute; right: 3px; top: 14px;
+  font-size: 8.5px; line-height: 1; padding: 1px 3px; border-radius: 4px;
+  font-weight: 700; color: #1a1410; background: #ffb44d;
+}
+/* 分支选择点：边框用不同颜色，形状仍是主线那套方块 */
+button.lr-map-node.bt-branch { border-width: 2px; }
+button.lr-map-node.bt-hidden { border-style: dotted; }
+/* ---- 道具图标 ---- */
+.itemCell { display: flex; align-items: center; gap: 8px; }
+.itemIcon {
+  width: 34px; height: 34px; border-radius: 6px; object-fit: contain;
+  background: rgba(255, 255, 255, .06); flex: none;
+}
+.itemIconNone { display: inline-block; border: 1px dashed var(--line); }
+/* ---- 标签页（活动详情内） ---- */
+.row.tabs button.mini.on { font-weight: 700; border-color: #ffd479; color: #ffd479; }
+.bt-detail { border-color: #ffd479; }
+
+
+/* ---- 分支活动剧情树节点（尺寸与 JS 里 BT_NODE_W/H 一致） ---- */
+.bt-canvas { position: relative; }
+button.bt-node {
+  position: absolute; width: 132px; height: 92px; box-sizing: border-box;
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 3px; padding: 6px 8px; border-radius: 10px; cursor: pointer;
+  border: 2px solid #4b4166; background: #1d1830; color: var(--text);
+  text-align: center; overflow: hidden;
+}
+button.bt-node .bt-node-head {
+  font-size: 11px; line-height: 1.2; font-weight: 600;
+  max-height: 26px; overflow: hidden;
+}
+button.bt-node .bt-node-body {
+  font-size: 10px; line-height: 1.2; color: var(--muted);
+  max-height: 24px; overflow: hidden;
+}
+button.bt-node .bt-node-status { font-size: 10px; color: var(--muted); }
+button.bt-node.bt-clear { border-color: #b46cff; background: #2a1f45; }
+button.bt-node.bt-clear .bt-node-status { color: #d9c2ff; }
+button.bt-node.bt-new { border-color: #63d6a0; border-style: dashed; }
+button.bt-node.bt-new .bt-node-status { color: #9fe6c4; }
+button.bt-node.bt-locked { opacity: .55; }
+button.bt-node:hover { border-color: #ffd479; }
+button.bt-node.bt-branch { border-width: 3px; }
+button.bt-node.bt-hidden { border-style: dotted; }
+/* 非 quest 依赖角标 */
+button.bt-node.bt-need-choice::before,
+button.bt-node.bt-need-item::before {
+  position: absolute; font-size: 9px; line-height: 1; padding: 1px 3px;
+  border-radius: 4px; font-weight: 700; color: #1a1410;
+}
+button.bt-node.bt-need-choice::before { content: '选'; right: 3px; top: 2px; background: #6fc3ff; }
+button.bt-node.bt-need-item::before { content: '道'; right: 3px; top: 2px; background: #ffb44d; }
+button.bt-node.bt-need-choice.bt-need-item::after {
+  content: '道'; position: absolute; right: 3px; top: 15px;
+  font-size: 9px; line-height: 1; padding: 1px 3px; border-radius: 4px;
+  font-weight: 700; color: #1a1410; background: #ffb44d;
+}
+
+
+/* 边线用 <path>：主线用 line，分支树用 path，两套都要有描边规则 */
+svg.lr-map-edges path { stroke: #3a3350; stroke-width: 3; fill: none; }
+svg.lr-map-edges path.on { stroke: #8f6bd6; }
+
+
+/* ---- 图例：与节点实际外观一一对应 ---- */
+.bt-wrap { position: relative; }
+.btSwatch {
+  display: inline-block; width: 26px; height: 16px; border-radius: 4px;
+  vertical-align: -3px; margin-right: 5px; border: 2px solid #4b4166; background: #1d1830;
+}
+.btSwatch.bt-sw-clear { border-color: #b46cff; background: #2a1f45; }
+.btSwatch.bt-sw-new { border-color: #63d6a0; border-style: dashed; }
+.btSwatch.bt-sw-locked { opacity: .55; }
+.btSwatch.bt-sw-branch { border-width: 3px; }
+.btSwatch.bt-sw-hidden { border-style: dotted; }
+.btTag {
+  display: inline-block; font-size: 10px; line-height: 1; padding: 1px 3px;
+  border-radius: 4px; font-weight: 700; color: #1a1410; margin-right: 4px;
+}
+.btTag.btTagChoice { background: #6fc3ff; }
+.btTag.btTagItem { background: #ffb44d; }
+.btEdgeSample {
+  display: inline-block; width: 22px; height: 0; vertical-align: 3px;
+  border-top: 3px solid #3a3350; margin-right: 5px;
+}
+.branchLegend { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; margin-top: 8px; }
+
+
+/* ---- 剧情树左右分栏：左图右详情，点节点不用滚动 ---- */
+.btSplit { display: flex; gap: 12px; align-items: flex-start; }
+.btSplitTree { flex: 1 1 auto; min-width: 0; }
+.btSplitSide {
+  flex: 0 0 260px; min-width: 260px; position: sticky; top: 8px;
+  max-height: calc(100vh - 160px); overflow: auto;
+  border: 1px solid var(--line); border-radius: 10px; background: #16121f;
+  padding: 10px 12px; font-size: 12px;
+}
+@media (max-width: 700px) {
+  .btSplit { flex-direction: column; }
+  .btSplitSide { flex: 1 1 auto; position: static; width: 100%; max-height: none; }
+}
+.btSide-head { border-bottom: 1px solid var(--line); padding-bottom: 8px; margin-bottom: 8px; }
+.btSide-title { font-size: 14px; font-weight: 700; }
+.btSide-sub { font-size: 11px; color: var(--muted); margin-top: 2px; }
+.btSide-state { margin-top: 6px; font-size: 11px; font-weight: 600; }
+.btSide-state.is-clear { color: #d9c2ff; }
+.btSide-state.is-open { color: #9fe6c4; }
+.btSide-state.is-locked { color: var(--muted); }
+.btSide-block { margin-bottom: 10px; }
+.btSide-label { font-size: 11px; color: #ffd479; font-weight: 700; margin-bottom: 4px; }
+.btChoiceItem {
+  display: flex; align-items: center; gap: 6px; padding: 3px 0;
+  border-bottom: 1px dashed rgba(255,255,255,.06);
+}
+.btChoiceItem.on { color: #9fe6c4; }
+.btChoiceNo {
+  flex: none; min-width: 16px; text-align: center; font-size: 10px;
+  background: rgba(255,255,255,.1); border-radius: 4px; padding: 1px 3px;
+}
+.btChoiceText { flex: 1 1 auto; }
+.btCondList { margin: 0; padding-left: 16px; line-height: 1.6; }
+.btReqRow { display: flex; gap: 6px; align-items: flex-start; padding: 3px 0; }
+.btReqRow.ok .btReqIcon { color: #63d6a0; }
+.btReqRow:not(.ok) .btReqIcon { color: #ff7b7b; }
+.btReqIcon { flex: none; font-weight: 700; }
+.btReqText { flex: 1 1 auto; line-height: 1.5; }
+.btSide-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 10px; }
+
+
+/* 树容器在 flex 里不能无限撑宽，否则会把侧栏挤到下一行 */
+.btSplitTree .bt-wrap { width: 100%; min-width: 0; }
+.btSplitTree .lr-map-scroll { max-height: 620px; }
+/* 侧栏始终在右侧，不被内容宽度顶掉 */
+.btSplit { flex-wrap: nowrap; }
+.btSplitSide { align-self: flex-start; }
+
+
+/* 侧栏始终占位：空的时候也保留 300px，避免点节点后树被压缩、详情被推出去 */
+.btSplitSide { display: block; }
+.btSplitSide:empty::before {
+  content: '点左侧节点查看详情';
+  color: var(--muted); font-size: 12px;
+}
+.btSplitSide:empty { display: block; }
+
+
+/* ---- 剧情树（主线与活动共用） ---- */
+.treeCanvasWrap { position: relative; width: 100%; min-width: 0; }
+.treeCanvasScroll {
+  overflow: auto; max-height: 620px; margin: 10px 0;
+  border: 1px solid var(--line); border-radius: 12px;
+  background: radial-gradient(circle at 30% 25%, #171325 0%, #0d0b13 78%);
+}
+.treeCanvas { position: relative; }
+svg.treeCanvasEdges { position: absolute; left: 0; top: 0; pointer-events: none; }
+svg.treeCanvasEdges path { stroke: #3a3350; stroke-width: 3; fill: none;
+  stroke-linecap: round; stroke-linejoin: round; }
+svg.treeCanvasEdges path.on { stroke: #8f6bd6; }
+button.treeNode {
+  position: absolute; box-sizing: border-box;
+  width: 88px; height: 60px; padding: 4px 6px; border-radius: 9px;
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 2px; cursor: pointer; text-align: center; overflow: hidden;
+  border: 2px solid #4b4166; background: #1d1830; color: var(--text);
+}
+button.treeNode .treeNodeLabel {
+  font-size: 11px; line-height: 1.2; font-weight: 600;
+  max-height: 27px; overflow: hidden;
+}
+button.treeNode .treeNodeSub { font-size: 10px; line-height: 1.1; color: var(--muted); }
+button.treeNode.tree-clear { border-color: #b46cff; background: #2a1f45; }
+button.treeNode.tree-clear .treeNodeSub { color: #d9c2ff; }
+button.treeNode.tree-open { border-color: #63d6a0; border-style: dashed; }
+button.treeNode.tree-open .treeNodeSub { color: #9fe6c4; }
+button.treeNode.tree-locked { opacity: .55; }
+button.treeNode:hover { border-color: #ffd479; }
+button.treeNode.tree-branch { border-width: 3px; }
+button.treeNode.tree-hidden { border-style: dotted; }
+button.treeNode.tree-need-choice::before,
+button.treeNode.tree-need-item::before {
+  position: absolute; font-size: 9px; line-height: 1; padding: 1px 3px;
+  border-radius: 4px; font-weight: 700; color: #1a1410;
+}
+button.treeNode.tree-need-choice::before { content: '选'; right: 3px; top: 2px; background: #6fc3ff; }
+button.treeNode.tree-need-item::before { content: '道'; right: 3px; top: 2px; background: #ffb44d; }
+button.treeNode.tree-need-choice.tree-need-item::after {
+  content: '道'; position: absolute; right: 3px; top: 15px;
+  font-size: 9px; line-height: 1; padding: 1px 3px; border-radius: 4px;
+  font-weight: 700; color: #1a1410; background: #ffb44d;
+}
+
+/* ---- 心魔战：Boss 血条与段位阶梯 ---- */
+.heartBoss { margin: 12px 0 4px; padding: 10px 12px;
+  border: 1px solid var(--line); border-radius: 8px; background: var(--soft); }
+.heartBoss-name { display: flex; align-items: center; gap: 8px;
+  font-weight: 600; margin-bottom: 8px; }
+.heartBoss-hp { height: 10px; border-radius: 5px; overflow: hidden;
+  background: var(--line); margin-bottom: 6px; }
+.heartBoss-bar { height: 100%; border-radius: 5px;
+  background: linear-gradient(90deg, #e0556a, #ff9b57); transition: width .2s ease; }
+.heartLadder { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+.heartStep { display: inline-flex; flex-direction: column; align-items: center;
+  min-width: 62px; padding: 5px 8px; border: 1px solid var(--line);
+  border-radius: 6px; background: var(--soft); font-size: 12px; }
+.heartStep b { font-weight: 500; color: var(--muted); font-size: 11px; }
+.heartStep.passed { border-color: #7a5c2e; }
+.heartStep.passed b { color: #b98a3e; }
+.heartStep.on { border-color: #d06a3a; background: #3a2418; color: #ffb44d; }
+.heartStep.on b { color: #ffb44d; }
