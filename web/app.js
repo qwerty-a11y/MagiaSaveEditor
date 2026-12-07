@@ -324,15 +324,17 @@
     return KEEP.baseline;
   }
 
-  // 每次渲染完成后调用：把还没被记录的框记成基线。
+  // 每次渲染完成后调用：把这一屏渲染出来的值定为基线。
+  //
+  // 必须每次覆盖，不能"只记第一次"：否则一次输入之后基线永远停在旧值，
+  // 那个框会一直被判定为"脏"，重绘时被无限回写——
+  // 典型表现就是「改成 10 再点全部清零」，服务端已经写 0，
+  // 输入框却被旧值 10 覆盖回去，看起来清零无效。
   function seedKeepBaseline() {
     var root = $('main');
     var baseline = keepBaseline();
     keepableInputs(root).forEach(function (node) {
-      var id = inputKeepKey(node, root);
-      if (!Object.prototype.hasOwnProperty.call(baseline, id)) {
-        baseline[id] = readKeepValue(node);
-      }
+      baseline[inputKeepKey(node, root)] = readKeepValue(node);
     });
   }
 
@@ -4970,13 +4972,15 @@ function renderSectionDetail() {
       { key: 'maxUseMagiaCount', label: '单场最多 Magia' },
       { key: 'maxUseDoppelCount', label: '单场最多 Doppel' }
     ];
+    // 真实值与输入框分开：左边只读显示存档现值，右边留空等用户填。
+    // 合在一个框里时，输入缓存会把服务端刚写入的新值顶掉。
     html += '<table class="miniTable"><thead><tr>'
       + '<th>字段</th><th>当前值</th><th>写入</th></tr></thead><tbody>';
     FIELDS.forEach(function (f) {
       html += '<tr><td>' + esc(f.label) + '</td>'
-        + '<td>' + fmt(m[f.key]) + '</td>'
-        + '<td><input type="number" min="0" value="' + esc(m[f.key] == null ? 0 : m[f.key])
-        + '" data-heart-field="' + f.key + '"> '
+        + '<td class="num">' + fmt(m[f.key]) + '</td>'
+        + '<td><input type="number" min="0" placeholder="新值" value=""'
+        + ' data-heart-field="' + f.key + '"> '
         + '<button class="mini" data-heart-save="' + f.key + '">写入</button></td></tr>';
     });
     html += '</tbody></table>';
@@ -5450,8 +5454,9 @@ function renderSectionDetail() {
         html += '<section class="panel"><h2>活动任务 <span class="small">'
           + chalDone + ' / ' + d.challenges.length + '</span></h2>'
           + '<p class="small">这些任务记在挑战表里，达成次数与目标次数可直接改。</p>'
+          // 当前值只读显示，写入框留空：两者合一会让输入缓存把服务端新值顶掉。
           + '<table class="miniTable"><thead><tr><th>任务</th><th>关联关卡</th>'
-          + '<th>达成 / 目标</th><th>状态</th><th>操作</th></tr></thead><tbody>';
+          + '<th>达成 / 目标</th><th>状态</th><th>写入达成</th><th>操作</th></tr></thead><tbody>';
         d.challenges.forEach(function (c) {
           var done = c.count > 0 && c.clearedCount >= c.count;
           html += '<tr class="' + (done ? 'doneRow' : '') + '">'
@@ -5460,13 +5465,12 @@ function renderSectionDetail() {
             + (c.table ? ' · ' + esc(c.table) : ' · 存档无记录') + '</div></td>'
             + '<td class="small">' + (c.questBattleId ? esc(c.questBattleId) : '—')
             + (c.note ? '<br>' + esc(c.note) : '') + '</td>'
-            + '<td><input type="number" min="0" value="' + esc(c.clearedCount) + '"'
-            + ' data-chal-done="' + c.challengeId + '">'
-            + ' / <input type="number" min="0" value="' + esc(c.count) + '"'
-            + ' data-chal-target="' + c.challengeId + '"></td>'
+            + '<td class="num">' + esc(c.clearedCount) + ' / ' + esc(c.count) + '</td>'
             + '<td>' + (done ? '<span class="tag ok">已达成</span>'
               : (c.clearedCount > 0 ? '<span class="tag">进行中</span>'
                 : '<span class="tag">未开始</span>')) + '</td>'
+            + '<td><input type="number" min="0" placeholder="次数" value=""'
+            + ' data-chal-done="' + c.challengeId + '"></td>'
             + '<td><button class="mini" data-chal-save="' + c.challengeId + '">写入</button>'
             + '<button class="mini" data-chal-fill="' + c.challengeId + '"'
             + ' data-chal-target-val="' + esc(c.count) + '">补满</button></td></tr>';
@@ -5652,13 +5656,20 @@ function renderSectionDetail() {
           var id = button.getAttribute('data-chal-save');
           var row = button.closest('tr');
           var doneInput = row.querySelector('[data-chal-done]');
-          var targetInput = row.querySelector('[data-chal-target]');
+          // 只写达成次数；目标次数是数据包里的定义，不在这里改
+          if (!doneInput.value.trim()) {
+            toast('先在「写入达成」框里填一个次数');
+            doneInput.focus();
+            return;
+          }
           var done = readInteger(doneInput, 0, 999999);
           if (done === null) { return; }
-          var target = readInteger(targetInput, 0, 999999);
-          if (target === null) { return; }
-          edit([{ op: 'event.challengeSet', key: S.eventSel, challengeId: Number(id),
-                  clearedCount: done, count: target }]);
+          var op = { op: 'event.challengeSet', key: S.eventSel,
+                     challengeId: Number(id), clearedCount: done };
+          edit([op], function () {
+            doneInput.value = '';
+            return Promise.resolve();
+          });
         });
       });
       // 登录剧情：单话与批量
@@ -5687,6 +5698,11 @@ function renderSectionDetail() {
         button.addEventListener('click', function () {
           var field = button.getAttribute('data-heart-save');
           var input = button.closest('tr').querySelector('[data-heart-field]');
+          if (!input.value.trim()) {
+            toast('先在「写入」框里填一个新值');
+            input.focus();
+            return;
+          }
           var value = readInteger(input, 0, 2147483647);
           if (value === null) { return; }
           var op = { op: 'heart.set', eventId: d.heart.eventId };
@@ -5952,7 +5968,7 @@ function renderSectionDetail() {
           + group.total + ' 条 · ' + esc(group.table) + '）</span></h2>'
           + '<div class="toolbar"><button data-fill="' + esc(group.table) + '">按目标补满</button>'
           + '<button data-zero="' + esc(group.table) + '">全部清零</button></div>'
-          + '<table><thead><tr><th>条件</th><th>目标</th><th>已达成</th>'
+          + '<table><thead><tr><th>条件</th><th>目标</th><th>当前值</th><th>写入</th>'
           + '<th>达成标志</th><th>领取标志</th></tr></thead><tbody>';
         group.rows.forEach(function (row) {
           // 游戏判定「是否达成」同时看 clearedCount 和 clearedAt；
@@ -5960,7 +5976,12 @@ function renderSectionDetail() {
           html += '<tr><td><b>' + esc(nl(row.label)) + '</b> <span class="small">#'
             + esc(row.challengeId) + '</span></td>'
             + '<td class="num">' + (row.target === null || row.target === undefined ? '—' : row.target) + '</td>'
-            + '<td><input data-ch type="number" min="0" value="' + esc(row.clearedCount) + '"> '
+            // 真实值与待输入值分开：左边只读显示存档现值，右边是用户要写的值。
+            // 合在一个框里时，「显示真实值」与「缓存用户没提交的输入」会互相覆盖——
+            // 改成 10 之后点全部清零，服务端写 0，框却被缓存的 10 顶回去。
+            + '<td class="num" data-ch-real="' + esc(row.challengeId) + '">'
+            + esc(row.clearedCount) + '</td>'
+            + '<td><input data-ch type="number" min="0" placeholder="新值" value=""> '
             + '<button class="mini" data-apply-ch="' + esc(group.table) + '" data-id="'
             + esc(row.challengeId) + '">应用</button></td>'
             + '<td>' + stampCell(group.table, row.challengeId, 'clearedAt', row.clearedAt) + '</td>'
@@ -5973,10 +5994,24 @@ function renderSectionDetail() {
       $('main').querySelectorAll('[data-apply-ch]').forEach(function (button) {
         button.addEventListener('click', function () {
           var input = button.closest('tr').querySelector('[data-ch]');
+          // 输入框只放用户要写的值，空着就是不写（避免把"没填"当成写 0）
+          if (!input.value.trim()) {
+            toast('先在「写入」框里填一个新值');
+            input.focus();
+            return;
+          }
           var value = readInteger(input);
           if (value === null) { return; }
-          edit([{ op: 'challenge.set', table: button.getAttribute('data-apply-ch'),
-            challengeId: Number(button.getAttribute('data-id')), clearedCount: value }]);
+          var table = button.getAttribute('data-apply-ch');
+          var id = Number(button.getAttribute('data-id'));
+          edit([{ op: 'challenge.set', table: table, challengeId: id,
+                  clearedCount: value }], function () {
+            // 写入成功后把输入框清空，真实值列由下一次渲染刷新
+            input.value = '';
+            var real = button.closest('tr').querySelector('[data-ch-real]');
+            if (real) { real.textContent = value; }
+            return Promise.resolve();
+          });
         });
       });
       // 达成 / 领取时间戳：标记用当前系统时间，清除就是删掉这个键。
