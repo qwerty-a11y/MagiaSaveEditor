@@ -4411,6 +4411,8 @@ function renderSectionDetail() {
       if (!d.branch) { return; }
       holder.innerHTML = branchChoicesBodyHtml(d.branch);
       bindChoiceButtons(d.branch);
+      // 重画后要重新挂展开状态监听，否则这一批 details 的 toggle 无人记录
+      bindTree('eventChoice');
     });
   }
 
@@ -4642,8 +4644,10 @@ function renderSectionDetail() {
     groups.forEach(function (g, index) {
       var label = (g.storyTitle ? g.storyTitle + ' · ' : '') + (g.title || '');
       var isFirst = index === 0;
-      html += '<details class="tree" data-key="btChoice' + esc(g.key) + '"'
-        + openState('eventChoice', g.key, isFirst) + '>'
+      // data-key 与 openState 的 key 必须完全一致，否则 bindTree 记的和读的对不上
+      var groupKey = 'btChoice' + g.key;
+      html += '<details class="tree" data-key="' + esc(groupKey) + '"'
+        + openState('eventChoice', groupKey, isFirst) + '>'
         + '<summary><b>' + esc(label || ('#' + g.questBattleId)) + '</b> '
         + '<span class="small">选项 ' + g.choices.length
         + (g.chosen.length ? ' · 已选 ' + g.chosen.length : ' · 未选')
