@@ -4742,20 +4742,14 @@ function renderSectionDetail() {
     if (!heart) { return ''; }
     var battle = heart.battle || {};
     var m = heart.member || {};
-    var html = '<section class="panel"><h2>心魔战状态'
-      + ' <span class="tag">' + esc(heart.name || ('#' + heart.eventId)) + '</span>'
-      + (heart.joined ? '<span class="tag ok">已参加</span>'
-        : '<span class="tag">未参加</span>')
-      + '</h2>';
 
     if (!heart.joined) {
-      return html + '<p class="small">这份存档没有这一期的组记录。'
-        + '组记录由游戏在进入心魔战时建立（含每日场次、GP、Boss 血量、战斗凭证），'
-        + '编辑器不伪造它——先开游戏参加一次，再回来改。</p>'
-        + heartRulesHtml(battle) + '</section>';
+      return '<h3>活动进度</h3>'
+        + '<p class="small">这份存档没有参加这一期，游戏里也没有建立组记录，'
+        + '所以没有可改的进度。先开游戏参加一次再来。</p>';
     }
 
-    html += '<div class="kvList">'
+    var html = '<h3>活动进度</h3><div class="kvList">'
       + '<div class="kv"><span>段位</span><strong>' + esc(heart.grade || '—')
       + '</strong></div>'
       + '<div class="kv"><span>勋章</span><strong>' + esc(heart.emblem || '—')
@@ -4771,7 +4765,7 @@ function renderSectionDetail() {
     // 段位阶梯：当前段位高亮，下一档写清还差多少 GP
     var ladder = battle.gradeLadder || [];
     if (ladder.length) {
-      html += '<h3>GP 段位阶梯</h3><div class="heartLadder">'
+      html += '<div class="heartLadder">'
         + ladder.map(function (step) {
             var on = step.grade === heart.grade;
             var passed = (m.totalGp || 0) >= (step.gp || 0);
@@ -4785,7 +4779,7 @@ function renderSectionDetail() {
     }
     var emblems = battle.emblemLadder || [];
     if (emblems.length) {
-      html += '<h3>勋章阈值（单日最高伤害）</h3><div class="heartLadder">'
+      html += '<div class="heartLadder">'
         + emblems.map(function (step) {
             var on = step.emblem === heart.emblem;
             var passed = (m.maxDailyDamage || 0) >= (step.damage || 0);
@@ -4794,67 +4788,39 @@ function renderSectionDetail() {
           }).join('') + '</div>';
     }
 
-    // 可改的字段：只放引擎读的进度量，段位 / 勋章由它推算
+    // 可改字段：只放引擎读的进度量，段位 / 勋章由它推算
     var FIELDS = [
-      { key: 'totalGp', label: '累计 GP', hint: '决定段位' },
-      { key: 'totalDamage', label: '累计伤害', hint: '决定 Boss 打到第几形态' },
-      { key: 'maxDailyDamage', label: '单日最高伤害', hint: '决定勋章' },
-      { key: 'lastDamage', label: '最近一场伤害', hint: '' },
-      { key: 'maxDamage', label: '单场最高伤害', hint: '' },
-      { key: 'remainBattleCount', label: '今日剩余场次', hint: '' },
-      { key: 'takeOverMp', label: '下场继承 MP', hint: '按队伍人数均分' },
-      { key: 'takeOverChargeCount', label: '下场继承充能', hint: '' },
-      { key: 'totalBattleCount', label: '累计战斗次数', hint: '' },
-      { key: 'maxUseMagiaCount', label: '单场最多 Magia', hint: '' },
-      { key: 'maxUseDoppelCount', label: '单场最多 Doppel', hint: '' }
+      { key: 'totalGp', label: '累计 GP' },
+      { key: 'totalDamage', label: '累计伤害' },
+      { key: 'maxDailyDamage', label: '单日最高伤害' },
+      { key: 'lastDamage', label: '最近一场伤害' },
+      { key: 'maxDamage', label: '单场最高伤害' },
+      { key: 'remainBattleCount', label: '今日剩余场次' },
+      { key: 'takeOverMp', label: '下场继承 MP' },
+      { key: 'takeOverChargeCount', label: '下场继承充能' },
+      { key: 'totalBattleCount', label: '累计战斗次数' },
+      { key: 'maxUseMagiaCount', label: '单场最多 Magia' },
+      { key: 'maxUseDoppelCount', label: '单场最多 Doppel' }
     ];
-    html += '<h3>可改字段</h3><table class="miniTable"><thead><tr>'
+    html += '<table class="miniTable"><thead><tr>'
       + '<th>字段</th><th>当前值</th><th>写入</th></tr></thead><tbody>';
     FIELDS.forEach(function (f) {
-      html += '<tr><td><div>' + esc(f.label) + '</div>'
-        + '<div class="small">' + esc(f.key)
-        + (f.hint ? ' · ' + esc(f.hint) : '') + '</div></td>'
+      html += '<tr><td>' + esc(f.label) + '</td>'
         + '<td>' + fmt(m[f.key]) + '</td>'
         + '<td><input type="number" min="0" value="' + esc(m[f.key] == null ? 0 : m[f.key])
         + '" data-heart-field="' + f.key + '"> '
         + '<button class="mini" data-heart-save="' + f.key + '">写入</button></td></tr>';
     });
     html += '</tbody></table>';
-    html += '<p class="small">段位与勋章由 GP / 单日伤害按游戏阈值反推，'
-      + '这里没有单独输入框——两者改了会自己跟着变，存档里不会留下与数值不符的旧段位。</p>';
 
     html += '<div class="row">'
-      + '<button class="mini" data-heart-quick="max">按当前上限填满</button>'
-      + '<button class="mini" data-heart-quick="zero">全部清零</button>'
+      + '<button class="mini" data-heart-quick="max">按上限填满</button>'
+      + '<button class="mini" data-heart-quick="zero">清零</button>'
       + '</div>';
 
-    return html + heartRulesHtml(battle) + '</section>';
+    return html;
   }
 
-  function heartRulesHtml(battle) {
-    if (!battle) { return ''; }
-    var reset = battle.resetTime == null ? null
-      : (Math.floor(battle.resetTime / 100) + ':'
-        + ('0' + (battle.resetTime % 100)).slice(-2));
-    return '<h3>游戏内规则</h3><div class="kvList">'
-      + '<div class="kv"><span>回合上限</span><strong>' + esc(battle.limitTurn || '—')
-      + ' 回合</strong></div>'
-      + '<div class="kv"><span>每日场次</span><strong>' + esc(battle.dailyBattles || '—')
-      + ' 场</strong></div>'
-      + '<div class="kv"><span>每日重置</span><strong>' + esc(reset || '—')
-      + '（本地时间）</strong></div>'
-      + '<div class="kv"><span>GP 倍率</span><strong>' + fmt(battle.gpRate)
-      + '</strong></div>'
-      + '<div class="kv"><span>参赛条件</span><strong>'
-      + (battle.requireMain ? '通关主线小节 ' + esc(battle.requireMain) : '无')
-      + '</strong></div>'
-      + '<div class="kv"><span>交换所货币</span><strong>'
-      + esc(battle.medalItemId || '—') + '</strong></div>'
-      + '</div>'
-      + '<p class="small">胜负判定是「撑满回合」：打满 '
-      + esc(battle.limitTurn || 6) + ' 回合即胜利，不要求击杀 Boss。'
-      + '战斗只累计伤害换 GP，Boss 血量是全服/本地进度，与你这一场是否打死无关。</p>';
-  }
 
   // 分支选择：按剧情节点分组，每组是一处做选择的地方。
   // 一个 storyId 对应剧情里的一次选择，选项编号在各组之间是连续的但含义独立。
@@ -5045,10 +5011,11 @@ function renderSectionDetail() {
 
   // 关卡与剧情小节合成一页：一个小节就是一个剧情节点，它下面的关卡是实际进度。
   // 非分支活动没有剧情树，靠这一页管理。
-  function eventQuestSectionHtml(key, sections, quests) {
+  function eventQuestSectionHtml(key, sections, quests, extraHtml) {
     if (!quests || !quests.length) {
       return '<section class="panel"><h2>关卡与剧情</h2>'
-        + '<p class="small">这个活动没有战斗关卡。</p></section>';
+        + '<p class="small">这个活动没有战斗关卡。</p>'
+        + (extraHtml || '') + '</section>';
     }
     var bySection = {};
     (sections || []).forEach(function (s) { bySection[s.sectionId] = s; });
@@ -5087,7 +5054,7 @@ function renderSectionDetail() {
         + '</summary><div class="treeBody">'
         + eventQuestTable(key, rows) + '</div></details>';
     });
-    return html + '</section>';
+    return html + (extraHtml || '') + '</section>';
   }
 
   function eventQuestTable(key, quests) {
@@ -5143,9 +5110,6 @@ function renderSectionDetail() {
       if (!d.branch && (d.quests.length || d.sections.length)) {
         evTabs.push({ id: 'quests', label: '关卡与剧情 (' + d.quests.length + ')' });
       }
-      if (d.heart) {
-        evTabs.push({ id: 'heart', label: '心魔战' });
-      }
       if (d.arena) {
         evTabs.push({ id: 'arena', label: '竞技场' });
       }
@@ -5179,7 +5143,7 @@ function renderSectionDetail() {
           navParts.push('活动任务 ' + d.challenges.length);
         }
         if (d.heart && d.heart.joined) {
-          navParts.push('心魔战段位 ' + (d.heart.grade || '—')
+          navParts.push('段位 ' + (d.heart.grade || '—')
             + ' · 勋章 ' + (d.heart.emblem || '—'));
         }
         html += '<section class="panel"><h2>这一页有什么</h2>'
@@ -5256,12 +5220,10 @@ function renderSectionDetail() {
 
       // ---- 关卡与剧情（同一条链路：小节=容器，关卡=进度；一起调）
       if (evTab === 'quests' && !d.branch) {
-        html += eventQuestSectionHtml(d.key, d.sections, d.quests);
-      }
-
-      // ---- 心魔战
-      if (evTab === 'heart' && d.heart) {
-        html += heartStateHtml(d.heart);
+        // 心魔战和别的族一样是活动关卡：进度面板并进同一块，
+        // 不单独占标签，也不单独占一块面板。
+        html += eventQuestSectionHtml(d.key, d.sections, d.quests,
+          heartStateHtml(d.heart));
       }
 
       // 竞技场：字段横跨 userArenaBattle 与 gameUser，两处都读，这里直接可改
