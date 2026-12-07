@@ -197,6 +197,8 @@
     }
     SCROLL.key = null;
     SCROLL.y = 0;
+    // 换了视图，同一路径上的框已经是另一件事，基线必须跟着换。
+    resetKeepBaseline();
     renderTabs();
     render();
   }
@@ -242,47 +244,158 @@
   // 重绘会冲掉用户正在填但还没点「应用」的输入框。
   // 这里在重绘前把「改过但没提交」的值记下来，重绘后按同样的键写回去。
   //
-  // 键用输入框所属行上的 data-spec（里面是 op + 字段），重绘前后一致；
-  // 不能用数组下标，行序可能变。
+  // 规则（对每个可输入元素一视同仁，不依赖谁给它加过属性）：
+  //   1. 扫描 $('main') 下**全部** input / select / textarea，排除按钮类和搜索框；
+  //   2. 键 = 定位路径。结构没变时同一个框得到同一个键，行序变了也不受影响；
+  //   3. 基线存在 JS 里，不能存 DOM——重绘时 DOM 整个被 innerHTML 换掉，
+  //      写在旧节点上的 data-initial 会跟着一起消失（这是原来失效的真因）；
+  //   4. 只有「值 ≠ 基线」的框才回写，没动过的框保持页面渲染出来的新值。
 
-  function inputKeepKey(node) {
-    var row = node.closest('[data-spec]');
-    if (row) {
-      return 'spec:' + row.getAttribute('data-spec');
+  // 不参与保全的控件：按钮类，以及用输入的搜索/筛选框（它们自带 change 事件重绘，
+  // 回写会和用户的连续输入打架）。
+  var KEEP_SKIP = 'button, [type=button], [type=submit], [type=reset], [type=checkbox],'
+    + ' [type=radio], [type=file], [type=hidden], [data-search], [data-filter],'
+    + ' [data-global-search], [data-tl-search], [data-tl-filter],'
+    + ' [data-keyword-filter], [data-pick-keyword], [data-search-input]';
+
+  function keepableInputs(root) {
+    if (!root) { return []; }
+    return Array.prototype.slice.call(
+      root.querySelectorAll('input, select, textarea')
+    ).filter(function (node) {
+      return !node.matches(KEEP_SKIP) && !node.disabled;
+    });
+  }
+
+  // 结构路径：从 main 往下按「同类兄弟里的第几个」逐级拼。重绘后同样的结构
+  // 得到同样的路径；某个区块消失时它的路径自然消失，不会串到别处。
+  //
+  // 计数必须跳过非同类兄弟继续往前数，不能遇到不同标签就停：
+  // <input><span><input> 这种行里，第二个 input 若只往回看一步就会和第一个
+  // 撞成同一个序号。
+  function inputKeepKey(node, root) {
+    var parts = [];
+    var cur = node;
+    while (cur && cur !== root && cur.parentNode) {
+      var index = 0;
+      var prev = cur.previousElementSibling;
+      while (prev) {
+        if (prev.tagName === cur.tagName) { index += 1; }
+        prev = prev.previousElementSibling;
+      }
+      parts.unshift(cur.tagName.toLowerCase() + ':' + index);
+      cur = cur.parentNode;
     }
-    // 没有 spec 的输入框用它在表单里的顺序 + 标签兜底
-    var label = '';
-    var wrap = node.closest('label') || node.parentNode;
-    if (wrap) {
-      var lab = wrap.querySelector('label');
-      if (lab) { label = lab.textContent.trim(); }
+    // type 参与键：同一位置从 number 换成 text 的框不该继承旧值。
+    return (node.getAttribute('type') || node.tagName.toLowerCase())
+      + '|' + parts.join('>');
+  }
+
+  function readKeepValue(node) {
+    if (node.type === 'checkbox' || node.type === 'radio') {
+      return node.checked ? '1' : '0';
     }
-    return 'pos:' + (node.getAttribute('data-keep') || '') + '|' + label;
+    return String(node.value);
+  }
+
+  function applyKeepValue(node, value) {
+    if (node.type === 'checkbox' || node.type === 'radio') {
+      node.checked = value === '1';
+      return;
+    }
+    if (String(node.value) !== String(value)) { node.value = value; }
+  }
+
+  // 基线随视图切换重置：换了页签/详情，同一路径上的框已经是另一件事。
+  var KEEP = { view: null, baseline: null };
+
+  function resetKeepBaseline() {
+    KEEP.view = viewKey();
+    KEEP.baseline = null;
+  }
+
+  // 拿当前这一屏的基线；第一次见到这一屏时现取（此时用户还没开始改）。
+  function keepBaseline() {
+    var key = viewKey();
+    if (KEEP.view !== key || !KEEP.baseline) {
+      KEEP.view = key;
+      KEEP.baseline = {};
+    }
+    return KEEP.baseline;
+  }
+
+  // 每次渲染完成后调用：把还没被记录的框记成基线。
+  function seedKeepBaseline() {
+    var root = $('main');
+    var baseline = keepBaseline();
+    keepableInputs(root).forEach(function (node) {
+      var id = inputKeepKey(node, root);
+      if (!Object.prototype.hasOwnProperty.call(baseline, id)) {
+        baseline[id] = readKeepValue(node);
+      }
+    });
   }
 
   function snapshotDirtyInputs() {
+    var root = $('main');
+    var baseline = keepBaseline();
     var out = [];
-    $('main').querySelectorAll('input[data-field], input[data-keep], select[data-field]').forEach(function (node) {
-      var initial = node.getAttribute('data-initial');
-      if (initial === null) {
-        // 首次见到这个框：把当前值记成初始值
-        node.setAttribute('data-initial', node.value);
+    keepableInputs(root).forEach(function (node) {
+      var id = inputKeepKey(node, root);
+      var current = readKeepValue(node);
+      if (!Object.prototype.hasOwnProperty.call(baseline, id)) {
+        // 这一屏里新出现的框（比如刚展开一块）：以它现在的值当基线
+        baseline[id] = current;
         return;
       }
-      if (String(node.value) === String(initial)) { return; }
-      out.push({ key: inputKeepKey(node), value: node.value });
+      if (current === baseline[id]) { return; }
+      out.push({ key: id, value: current });
     });
     return out;
   }
 
+  // 局部刷新（只换一块 innerHTML）也要保住这一块里的输入。
+  // 用 holder 当根算键，作用域天然隔离，不会和页面别处的同构路径撞。
+  function withLocalKeep(holder, redraw) {
+    if (!holder) { return redraw(); }
+    var before = {};
+    keepableInputs(holder).forEach(function (node) {
+      before[inputKeepKey(node, holder)] = readKeepValue(node);
+    });
+    return redraw().then(function (value) {
+      keepableInputs(holder).forEach(function (node) {
+        var id = inputKeepKey(node, holder);
+        if (!Object.prototype.hasOwnProperty.call(before, id)) { return; }
+        if (readKeepValue(node) !== before[id]) { applyKeepValue(node, before[id]); }
+      });
+      return value;
+    });
+  }
+
   function restoreDirtyInputs(saved) {
-    if (!saved || !saved.length) { return; }
-    $('main').querySelectorAll('input[data-field], input[data-keep], select[data-field]').forEach(function (node) {
-      var key = inputKeepKey(node);
-      for (var i = 0; i < saved.length; i++) {
-        if (saved[i].key !== key) { continue; }
-        if (String(node.value) !== String(saved[i].value)) { node.value = saved[i].value; }
-        break;
+    var root = $('main');
+    var restored = {};
+    if (saved && saved.length) {
+      keepableInputs(root).forEach(function (node) {
+        var id = inputKeepKey(node, root);
+        for (var i = 0; i < saved.length; i++) {
+          if (saved[i].key !== id) { continue; }
+          applyKeepValue(node, saved[i].value);
+          restored[id] = true;
+          break;
+        }
+      });
+    }
+    // 回写完之后补基线：新渲染出来的框如果没有旧值，就以新值为基线，
+    // 否则下一轮会把「服务端推过来的新值」误判成用户输入。
+    var baseline = keepBaseline();
+    keepableInputs(root).forEach(function (node) {
+      var id = inputKeepKey(node, root);
+      if (restored[id]) { return; }
+      if (!Object.prototype.hasOwnProperty.call(baseline, id)) {
+        baseline[id] = readKeepValue(node);
+      } else if (saved && saved.some(function (s) { return s.key === id; })) {
+        baseline[id] = readKeepValue(node);
       }
     });
   }
@@ -325,6 +438,7 @@
     return task.then(function () {
       if (epoch !== renderEpoch) { return; }
       restoreDirtyInputs(savedInputs);
+      seedKeepBaseline();
       restoreScroll(epoch);
     }, function (error) {
       if (epoch !== renderEpoch) { return; }
@@ -4409,10 +4523,13 @@ function renderSectionDetail() {
     if (!holder || !S.eventSel) { return Promise.resolve(); }
     return api('/api/view/event?key=' + encodeURIComponent(S.eventSel)).then(function (d) {
       if (!d.branch) { return; }
-      holder.innerHTML = branchChoicesBodyHtml(d.branch);
-      bindChoiceButtons(d.branch);
-      // 重画后要重新挂展开状态监听，否则这一批 details 的 toggle 无人记录
-      bindTree('eventChoice');
+      return withLocalKeep(holder, function () {
+        holder.innerHTML = branchChoicesBodyHtml(d.branch);
+        bindChoiceButtons(d.branch);
+        // 重画后要重新挂展开状态监听，否则这一批 details 的 toggle 无人记录
+        bindTree('eventChoice');
+        return Promise.resolve();
+      });
     });
   }
 
