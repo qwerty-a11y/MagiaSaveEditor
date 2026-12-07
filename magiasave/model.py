@@ -12,6 +12,7 @@ import datetime
 import json
 import os
 import re
+import time
 import uuid
 
 from . import growth, jsjson, paths, protocol, slot
@@ -107,6 +108,17 @@ _ALLOWED_PATTERNS = [
     r"^state\.user(Daily|Limited|Total|Doppel)ChallengeList$",
     r"^state\.userGachaKindList\[\d+\]\.(totalCount|dailyCount|weeklyCount|monthlyCount)$",
     r"^state\.userGachaGroupList\[\d+\]\.(count|paid|totalCount|dailyCount|weeklyCount|monthlyCount)$",
+    # 心魔战（GROUPBATTLE）的本地组记录。引擎在 profile.groupBattle / groupBattleStates
+    # 两处各存一份，全部字段由游戏自己维护；编辑器只碰玩家可见的进度量，
+    # 不碰 quotaDay / receipts / history —— 那两个是幂等事务凭证，改了会破坏重放。
+    r"^groupBattle(\.(eventId|dailyDamage))?$",
+    r"^groupBattle\.member\.(grade|totalGp|totalDamage|lastDamage|maxDamage|maxDailyDamage"
+    r"|maxEmblem|remainBattleCount|takeOverMp|takeOverChargeCount|totalBattleCount"
+    r"|maxUseMagiaCount|maxUseDoppelCount|difficultyId|deckType)$",
+    r"^groupBattleStates(\.\d+)?(\.(eventId|dailyDamage))?$",
+    r"^groupBattleStates\.\d+\.member\.(grade|totalGp|totalDamage|lastDamage|maxDamage"
+    r"|maxDailyDamage|maxEmblem|remainBattleCount|takeOverMp|takeOverChargeCount"
+    r"|totalBattleCount|maxUseMagiaCount|maxUseDoppelCount|difficultyId|deckType)$",
 ]
 _ALLOWED_RE = [re.compile(pattern) for pattern in _ALLOWED_PATTERNS]
 
@@ -4722,6 +4734,12 @@ class Editor:
             "challenges": challenge_rows,
             "adventures": [adventure_row(aid) for aid in entry.get("adventures") or []],
         }
+        # 心魔战：组记录（membership）单独一块，字段由引擎维护
+        if entry.get("family") == "group-battle" and entry.get("battle"):
+            for row in self.heart_state().get("rows") or []:
+                if row["eventId"] == entry.get("eventId"):
+                    payload["heart"] = row
+                    break
         if entry.get("family") == "arena":
             payload["arena"] = self._arena_detail()
         # 分支活动：剧情树 + 选项 + 条件
@@ -5251,6 +5269,221 @@ class Editor:
             touched.append(field)
         if not touched:
             raise ValidationError("没有要修改的竞技场字段", code="empty_ops")
+        return {"changed": touched}
+
+    # ------------------------------------------------------------ 心魔战（GROUPBATTLE）
+
+    # 引擎按阈值取档，编辑器也只允许写会由阈值重新推算的字段，
+    # 所以界面显示值与游戏内一定一致。
+    HEART_GRADE_FIELDS = ("totalGp", "totalDamage", "lastDamage", "maxDamage")
+    HEART_COUNT_FIELDS = ("remainBattleCount", "takeOverMp", "takeOverChargeCount",
+                          "totalBattleCount", "maxUseMagiaCount", "maxUseDoppelCount")
+
+    def heart_state(self):
+        """当前存档里的心魔战状态，按游戏内口径整理。
+
+        引擎在 profile.groupBattle（当前期）与 groupBattleStates[期号]
+        各存一份同样的 membership；两处都要读，否则切换期后看到的还是上一期。
+        """
+        profile = self.profile
+        catalog = self.event_catalog()
+        by_event = {}
+        for entry in catalog.get("events") or []:
+            if entry.get("family") != "group-battle" or not entry.get("battle"):
+                continue
+            by_event[int(entry["eventId"])] = entry
+
+        def member_of(event_id):
+            holder = profile.get("groupBattle")
+            if holder and int(holder.get("eventId") or 0) == event_id:
+                return holder, "groupBattle"
+            states = profile.get("groupBattleStates") or {}
+            holder = states.get(str(event_id))
+            if holder:
+                return holder, "groupBattleStates.%d" % event_id
+            return None, None
+
+        rows = []
+        for event_id in sorted(by_event):
+            entry = by_event[event_id]
+            holder, path = member_of(event_id)
+            member = (holder or {}).get("member") or {}
+            battle = entry.get("battle") or {}
+            # 段位与勋章由阈值反推，和引擎 threshold() 同一套算法
+            grade = self._heart_grade(battle.get("gradeLadder") or [],
+                                      member.get("totalGp"))
+            emblem = self._heart_emblem(battle.get("emblemLadder") or [],
+                                        member.get("maxDailyDamage"))
+            ladder = battle.get("gradeLadder") or []
+            next_gp = None
+            for step in ladder:
+                if (step.get("gp") or 0) > (member.get("totalGp") or 0):
+                    next_gp = step.get("gp")
+                    break
+            rows.append({
+                "eventId": event_id,
+                "key": entry.get("key"),
+                "name": entry.get("name"),
+                "start": entry.get("start"),
+                "end": entry.get("end"),
+                "battle": battle,
+                "joined": holder is not None,
+                "path": path,
+                "member": member or None,
+                "dailyDamage": (holder or {}).get("dailyDamage"),
+                "quotaDay": (holder or {}).get("quotaDay"),
+                "grade": grade,
+                "emblem": emblem,
+                "nextGradeGp": next_gp,
+                "battles": len(holder and holder.get("history") or []),
+                "boss": self._heart_boss(battle, member.get("totalDamage")),
+            })
+        rows.sort(key=lambda row: (not row["joined"], -int(row["eventId"])))
+        return {"rows": rows,
+                "joined": [row for row in rows if row["joined"]],
+                "quotaDay": self._heart_quota_day()}
+
+    @staticmethod
+    def _heart_grade(ladder, gp):
+        gp = int(gp or 0)
+        best = None
+        for step in sorted(ladder, key=lambda x: int(x.get("gp") or 0)):
+            if gp >= int(step.get("gp") or 0):
+                best = step.get("grade")
+        return best
+
+    @staticmethod
+    def _heart_emblem(ladder, damage):
+        damage = int(damage or 0)
+        best = None
+        for step in sorted(ladder, key=lambda x: int(x.get("damage") or 0)):
+            if damage >= int(step.get("damage") or 0):
+                best = step.get("emblem")
+        return best
+
+    @staticmethod
+    def _heart_boss(battle, total_damage):
+        """Boss 当前形态：引擎 bossForDamage() 的同一套算法。
+
+        每击破一次换下一形态，HP 每级递增 bossHpIncrement；
+        累计伤害先填满低等级的池子，余下的落在当前这级。
+        """
+        base = int(battle.get("bossHp") or 0)
+        step = int(battle.get("bossHpIncrement") or 0)
+        damage = int(total_damage or 0)
+        if base <= 0:
+            return None
+
+        def spent(count):
+            return count * base + step * count * (count - 1) // 2
+
+        low, high = 0, damage // base + 1
+        while low + 1 < high:
+            mid = (low + high) // 2
+            if spent(mid) <= damage:
+                low = mid
+            else:
+                high = mid
+        level = int(battle.get("bossLevel") or 1) + low
+        max_hp = base + step * low
+        return {
+            "bossId": battle.get("bossId"),
+            "name": battle.get("bossName"),
+            "attribute": battle.get("bossAttribute"),
+            "level": level,
+            "maxHp": max_hp,
+            "currentHp": max_hp - (damage - spent(low)),
+            "defeated": low,
+        }
+
+    def _heart_quota_day(self):
+        """引擎的每日配额日：按 dayTerminationTime 的时分切日。"""
+        for entry in self.event_catalog().get("events") or []:
+            if entry.get("family") != "group-battle" or not entry.get("battle"):
+                continue
+            raw = (entry["battle"].get("resetTime") or 1600)
+            hour, minute = divmod(int(raw), 100)
+            now = time.time() * 1000
+            return int((now - (hour * 60 + minute) * 60000) // 86400000)
+        return None
+
+    # 引擎不允许外部指定段位 / 勋章 / 复活时间 / 事务凭证：
+    #   grade      由 group-battle.js:303 threshold(gradeRewardList, totalGp) 反推
+    #   maxEmblem  由 group-battle.js:303 threshold(emblemRewardList, maxDailyDamage) 反推
+    #   quotaDay   由 group-battle.js:34 quotaDay() 按 dayTerminationTime 算
+    #   receipts / history 是幂等重放凭证
+    # 所以这里只放行玩家可见的进度量，其余在写入时按引擎公式同步或直接拒绝。
+    HEART_SET_FIELDS = ("totalGp", "totalDamage", "lastDamage", "maxDamage",
+                        "maxDailyDamage", "remainBattleCount", "takeOverMp",
+                        "takeOverChargeCount", "totalBattleCount",
+                        "maxUseMagiaCount", "maxUseDoppelCount")
+
+    def _op_heart_set(self, profile, op, _force, extra):
+        """心魔战：改玩家可见的进度量，段位与勋章按引擎公式跟着重算。"""
+        allowed = {"op", "eventId", "scope"} | set(self.HEART_SET_FIELDS)
+        unknown = set(op) - allowed
+        if unknown:
+            raise ValidationError("心魔战不支持修改: %s" % ", ".join(sorted(unknown)),
+                                  code="invalid_argument")
+        try:
+            event_id = int(op.get("eventId"))
+        except (TypeError, ValueError):
+            raise ValidationError("缺少活动号", code="invalid_argument")
+        catalog = self.event_catalog()
+        entry = None
+        for row in catalog.get("events") or []:
+            if row.get("family") == "group-battle" and int(row.get("eventId") or 0) == event_id:
+                entry = row
+                break
+        if entry is None or not entry.get("battle"):
+            raise ValidationError("没有心魔战 %d" % event_id, code="path_missing")
+        battle = entry["battle"]
+
+        holder = profile.get("groupBattle")
+        if holder and int(holder.get("eventId") or 0) == event_id:
+            path = "groupBattle"
+        else:
+            holder = (profile.get("groupBattleStates") or {}).get(str(event_id))
+            path = "groupBattleStates.%d" % event_id
+        member = (holder or {}).get("member") if holder else None
+        if not isinstance(member, dict):
+            raise ValidationError(
+                "这份存档还没参加心魔战 %d —— 组记录由游戏在进入活动时建立，"
+                "编辑器不伪造 membership" % event_id,
+                code="path_missing")
+
+        touched = []
+        for field in self.HEART_SET_FIELDS:
+            if field not in op:
+                continue
+            value = _int(op.get(field), field, 0, 2 ** 31 - 1)
+            member[field] = value
+            extra.add("%s.member.%s" % (path, field))
+            touched.append(field)
+
+        # 段位与勋章是 localStorage 里的存量字段，引擎写结果时会重算；
+        # 这里同步算一次，避免存档里存着与 GP 不符的旧段位。
+        if "totalGp" in op:
+            grade = self._heart_grade(battle.get("gradeLadder") or [],
+                                      member.get("totalGp"))
+            if grade:
+                member["grade"] = grade
+                extra.add("%s.member.grade" % path)
+        if "maxDailyDamage" in op:
+            emblem = self._heart_emblem(battle.get("emblemLadder") or [],
+                                        member.get("maxDailyDamage"))
+            if emblem:
+                member["maxEmblem"] = emblem
+                extra.add("%s.member.maxEmblem" % path)
+            # 当日累计伤害与最高单日伤害同源，两处必须一致，
+            # 否则今日勋章与历史勋章会打架。
+            if holder.get("dailyDamage") != member.get("maxDailyDamage"):
+                holder["dailyDamage"] = member.get("maxDailyDamage")
+                extra.add("%s.dailyDamage" % path)
+                if path == "groupBattle":
+                    extra.add("groupBattle.dailyDamage")
+        if not touched:
+            raise ValidationError("没有要修改的心魔战字段", code="empty_ops")
         return {"changed": touched}
 
     def _op_event_clear(self, profile, op, _force, extra):

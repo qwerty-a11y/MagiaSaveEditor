@@ -1119,3 +1119,22 @@ button.treeNode.tree-need-choice.tree-need-item::after {
   font-size: 9px; line-height: 1; padding: 1px 3px; border-radius: 4px;
   font-weight: 700; color: #1a1410; background: #ffb44d;
 }
+
+/* ---- 心魔战：Boss 血条与段位阶梯 ---- */
+.heartBoss { margin: 12px 0 4px; padding: 10px 12px;
+  border: 1px solid var(--line); border-radius: 8px; background: var(--soft); }
+.heartBoss-name { display: flex; align-items: center; gap: 8px;
+  font-weight: 600; margin-bottom: 8px; }
+.heartBoss-hp { height: 10px; border-radius: 5px; overflow: hidden;
+  background: var(--line); margin-bottom: 6px; }
+.heartBoss-bar { height: 100%; border-radius: 5px;
+  background: linear-gradient(90deg, #e0556a, #ff9b57); transition: width .2s ease; }
+.heartLadder { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+.heartStep { display: inline-flex; flex-direction: column; align-items: center;
+  min-width: 62px; padding: 5px 8px; border: 1px solid var(--line);
+  border-radius: 6px; background: var(--soft); font-size: 12px; }
+.heartStep b { font-weight: 500; color: var(--muted); font-size: 11px; }
+.heartStep.passed { border-color: #7a5c2e; }
+.heartStep.passed b { color: #b98a3e; }
+.heartStep.on { border-color: #d06a3a; background: #3a2418; color: #ffb44d; }
+.heartStep.on b { color: #ffb44d; }

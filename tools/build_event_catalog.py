@@ -237,6 +237,8 @@ class Collector:
                 "quests": quests,
                 "challenges": sorted(row["challenges"], key=lambda c: c["id"]),
                 "adventures": row["adventures"],
+                # 心魔战的战斗规则（其他族没有这个键）
+                "battle": row.get("battle"),
             })
         out.sort(key=lambda r: (r["start"] or "9999", r["family"] or "",
                                 r["eventId"] or 0))
@@ -304,6 +306,42 @@ def collect_branch(archive, col, meta):
             col.quest(key, quest_id, label=label, group=group, note=note,
                       section=section_id)
     return
+
+
+def heart_battle_params(group, boss, rewards, increment, condition, medal):
+    """把一期心魔战的战斗规则整理成界面要用的形状。
+
+    数值全部来自数据包，口径见 offline/src/group-battle.js：
+      :142-153  GP / 评价系数 / 勋章公式   -> gpRate / emblemLadder
+      :120      threshold() 取最近下界      -> gradeLadder / emblemLadder
+      :126-130  bossForDamage() 换形态      -> bossHp / bossHpIncrement
+      :34       每日配额按 dayTermination  -> resetTime
+    """
+    ranks = sorted(rewards.get("gradeRewardList") or [],
+                   key=lambda x: as_int(x.get("requiredGp")) or 0)
+    emblems = sorted(rewards.get("emblemRewardList") or [],
+                     key=lambda x: as_int(x.get("threshold")) or 0)
+    return {
+        "limitTurn": as_int(group.get("limitedTurn")),
+        "dailyBattles": as_int(group.get("maxBattleCount")),
+        "maxGoodCount": as_int(group.get("maxGoodCount")),
+        "addGoodMp": as_int(group.get("addGoodMpNum")),
+        "resetTime": as_int(group.get("dayTerminationTime")),
+        "medalItemId": medal,
+        "bossId": as_int(boss.get("bossId")),
+        "bossName": text(boss.get("nameZh")) or text(boss.get("name")),
+        "bossLevel": as_int(boss.get("level")),
+        "bossHp": as_int(boss.get("maxHp")),
+        "bossHpIncrement": as_int(increment),
+        "bossAttribute": text(boss.get("attributeId")),
+        "gpRate": as_int(boss.get("gpRate")),
+        "requireMain": condition,
+        "gradeLadder": [{"grade": text(x.get("grade")),
+                         "gp": as_int(x.get("requiredGp"))} for x in ranks],
+        "emblemLadder": [{"emblem": text(x.get("emblem")),
+                          "damage": as_int(x.get("threshold"))} for x in emblems],
+    }
+
 
 
 def collect_group_battle(archive, col, meta):
@@ -389,6 +427,88 @@ def collect_group_battle(archive, col, meta):
             col.section(key, section_id,
                         label=text(meta.section(section_id).get("title")),
                         group=default_group)
+        # 心魔战的战斗规则全部来自 offline/src/group-battle.js，界面要按游戏内的
+        # 口径显示回合上限、每日场次、复活时间、GP 档位与 Boss HP 曲线。
+        col.event(key, battle=heart_battle_params(
+            event.get("regularEventGroupBattle") or {},
+            row.get("boss") or {},
+            row.get("rewards") or {},
+            row.get("bossHpIncrement"),
+            (event.get("regularEventCondition") or {}).get("parameter"),
+            (event.get("regularEventGroupBattle") or {}).get("medalItemId")))
+
+
+
+def collect_heart_standalone(archive, col, meta):
+    """期 2036 / 2039：这两期不在 group-battle-periods.json 里。
+
+    它们是两份独立数据（各自一条 policy），但游戏里照样能打：
+      group-battle.js:24  config() 接受 'same-enemy-2036-local-v1'
+      group-battle.js:22  config() 接受 'indexed-group-battle-2039-local-v1'
+      group-battle-pages.js:12 enabled() 两者都算开启
+    所以不能因为不在 periods 里就把它们当成不可玩。
+    """
+    # ---- 2036：目标体在 target.event / target.quest / target.section 下
+    data = load(archive, "offline/data/group-battle-2036-same-enemy-inputs.json")
+    if data:
+        target = data.get("target") or {}
+        event = target.get("event") or {}
+        quest = target.get("quest") or {}
+        section = target.get("section") or {}
+        event_id = as_int(event.get("regularEventId"))
+        if event_id:
+            key = "group-battle:%s" % event_id
+            coin = (target.get("coin") or {}).get("itemCode")
+            group = event.get("regularEventGroupBattle") or {}
+            col.event(key, family="group-battle", eventId=event_id,
+                      name=text(event.get("name")),
+                      start=norm(event.get("startAt")), end=norm(event.get("endAt")),
+                      basis="group-battle-2036-same-enemy-inputs.json")
+            quest_id = as_int(quest.get("questBattleId"))
+            section_id = as_int(section.get("sectionId") or quest.get("sectionId"))
+            boss_name = text(section.get("title")) or text(event.get("name"))
+            col.section(key, section_id, label=boss_name)
+            col.quest(key, quest_id, section=section_id, label=boss_name,
+                      note="特别篇")
+            # 2036 没有 difficultyList，单档；Boss 数值取自它自己的 native
+            col.event(key, battle=heart_battle_params(
+                group,
+                {"bossId": 41, "name": boss_name, "nameZh": boss_name,
+                 "level": 1, "attributeId": "VOID", "maxHp": 200000,
+                 "gpRate": 1700},
+                data.get("localRewardBasis") or {}, 20000,
+                (event.get("regularEventCondition") or {}).get("parameter"), coin))
+
+    # ---- 2039：目标体就在顶层
+    data = load(archive, "offline/data/group-battle-2039.json")
+    if data:
+        event = data.get("event") or {}
+        event_id = as_int(event.get("regularEventId"))
+        if event_id:
+            key = "group-battle:%s" % event_id
+            boss = data.get("boss") or {}
+            group = event.get("regularEventGroupBattle") or {}
+            tables = data.get("tables") or {}
+            col.event(key, family="group-battle", eventId=event_id,
+                      name=text(event.get("name")) or text(data.get("displayName")),
+                      start=norm(event.get("startAt")), end=norm(event.get("endAt")),
+                      basis="group-battle-2039.json")
+            default_group = None
+            for sid, srow in (tables.get("section") or {}).items():
+                section_id = as_int((srow or {}).get("sectionId") or sid)
+                col.section(key, section_id, label=text((srow or {}).get("title")))
+            for qid, qrow in (tables.get("questBattle") or {}).items():
+                quest_id = as_int((qrow or {}).get("questBattleId") or qid)
+                section_id = as_int((qrow or {}).get("sectionId"))
+                label = text(boss.get("nameZh")) or text(boss.get("name")) \
+                    or ("第%d战" % (as_int((qrow or {}).get("sectionIndex")) or 1))
+                col.quest(key, quest_id, section=section_id, label=label,
+                          note="特别篇")
+            col.event(key, battle=heart_battle_params(
+                group, boss, data.get("rewards") or {},
+                data.get("bossHpIncrement"),
+                (event.get("regularEventCondition") or {}).get("parameter"),
+                group.get("medalItemId")))
 
 
 def collect_daily_tower(archive, col, meta):
@@ -813,6 +933,7 @@ def main(argv=None):
     with zipfile.ZipFile(args.source) as archive:
         collect_branch(archive, col, meta)
         collect_group_battle(archive, col, meta)
+        collect_heart_standalone(archive, col, meta)
         collect_daily_tower(archive, col, meta)
         collect_witch(archive, col, meta)
         collect_event_tower(archive, col, meta)

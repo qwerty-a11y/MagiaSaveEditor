@@ -6,7 +6,7 @@
     spiritSel: null, pieceSel: null, deckSel: null, chapterMap: null, sectionSel: null,
     questTab: 'normal',
     branchPoint: null,
-    evTab: 'overview',
+    evTab: null,
     branchPart: null,
     pieceFilter: { rank: '', type: '', limit: '', charaId: '', sort: '', order: 'desc', keyword: '' },
     itemsNav: { family: null, group: null }, open: {} };
@@ -4596,6 +4596,149 @@ function renderSectionDetail() {
     return parts.join('\n');
   }
 
+  // ---- 心魔战（GROUPBATTLE）
+  // 规则全部来自 offline/src/group-battle.js：段位由 GP 阈值反推、勋章由单日
+  // 最高伤害反推、Boss 每击破一次换下一形态。界面按同一套口径显示，
+  // 所以改完 GP 段位会自己动，不需要（也不允许）单独改段位。
+  var HEART_ATTR = { FIRE: '火', WATER: '水', TIMBER: '木', LIGHT: '光',
+                     DARK: '暗', VOID: '无', ALL: '全' };
+
+  function heartAttrLabel(key) { return HEART_ATTR[key] || key || '—'; }
+
+  function heartBossHtml(boss, battle) {
+    if (!boss) { return ''; }
+    var pct = boss.maxHp ? Math.round(boss.currentHp * 1000 / boss.maxHp) / 10 : 0;
+    return '<div class="heartBoss">'
+      + '<div class="heartBoss-name">' + esc(boss.name || '—')
+      + ' <span class="tag">' + esc(heartAttrLabel(boss.attribute)) + '</span>'
+      + ' <span class="tag">Lv ' + esc(boss.level) + '</span></div>'
+      + '<div class="heartBoss-hp"><div class="heartBoss-bar" style="width:'
+      + Math.max(0, Math.min(100, pct)) + '%"></div></div>'
+      + '<div class="small">HP ' + fmt(boss.currentHp) + ' / ' + fmt(boss.maxHp)
+      + '（' + pct + '%） · 已击破 ' + esc(boss.defeated) + ' 次'
+      + (battle && battle.bossHpIncrement
+        ? ' · 每击破一次上限 +' + fmt(battle.bossHpIncrement) : '')
+      + '</div></div>';
+  }
+
+  function heartStateHtml(heart) {
+    if (!heart) { return ''; }
+    var battle = heart.battle || {};
+    var m = heart.member || {};
+    var html = '<section class="panel"><h2>心魔战状态'
+      + ' <span class="tag">' + esc(heart.name || ('#' + heart.eventId)) + '</span>'
+      + (heart.joined ? '<span class="tag ok">已参加</span>'
+        : '<span class="tag">未参加</span>')
+      + '</h2>';
+
+    if (!heart.joined) {
+      return html + '<p class="small">这份存档没有这一期的组记录。'
+        + '组记录由游戏在进入心魔战时建立（含每日场次、GP、Boss 血量、战斗凭证），'
+        + '编辑器不伪造它——先开游戏参加一次，再回来改。</p>'
+        + heartRulesHtml(battle) + '</section>';
+    }
+
+    html += '<div class="kvList">'
+      + '<div class="kv"><span>段位</span><strong>' + esc(heart.grade || '—')
+      + '</strong></div>'
+      + '<div class="kv"><span>勋章</span><strong>' + esc(heart.emblem || '—')
+      + '</strong></div>'
+      + '<div class="kv"><span>累计 GP</span><strong>' + fmt(m.totalGp)
+      + '</strong></div>'
+      + '<div class="kv"><span>今日伤害</span><strong>' + fmt(heart.dailyDamage)
+      + '</strong></div>'
+      + '</div>';
+
+    html += heartBossHtml(heart.boss, battle);
+
+    // 段位阶梯：当前段位高亮，下一档写清还差多少 GP
+    var ladder = battle.gradeLadder || [];
+    if (ladder.length) {
+      html += '<h3>GP 段位阶梯</h3><div class="heartLadder">'
+        + ladder.map(function (step) {
+            var on = step.grade === heart.grade;
+            var passed = (m.totalGp || 0) >= (step.gp || 0);
+            return '<span class="heartStep' + (on ? ' on' : (passed ? ' passed' : ''))
+              + '">' + esc(step.grade) + '<b>' + fmt(step.gp) + '</b></span>';
+          }).join('') + '</div>';
+      if (heart.nextGradeGp != null) {
+        html += '<p class="small">下一档还差 '
+          + fmt(Math.max(0, heart.nextGradeGp - (m.totalGp || 0))) + ' GP。</p>';
+      }
+    }
+    var emblems = battle.emblemLadder || [];
+    if (emblems.length) {
+      html += '<h3>勋章阈值（单日最高伤害）</h3><div class="heartLadder">'
+        + emblems.map(function (step) {
+            var on = step.emblem === heart.emblem;
+            var passed = (m.maxDailyDamage || 0) >= (step.damage || 0);
+            return '<span class="heartStep' + (on ? ' on' : (passed ? ' passed' : ''))
+              + '">' + esc(step.emblem) + '<b>' + fmt(step.damage) + '</b></span>';
+          }).join('') + '</div>';
+    }
+
+    // 可改的字段：只放引擎读的进度量，段位 / 勋章由它推算
+    var FIELDS = [
+      { key: 'totalGp', label: '累计 GP', hint: '决定段位' },
+      { key: 'totalDamage', label: '累计伤害', hint: '决定 Boss 打到第几形态' },
+      { key: 'maxDailyDamage', label: '单日最高伤害', hint: '决定勋章' },
+      { key: 'lastDamage', label: '最近一场伤害', hint: '' },
+      { key: 'maxDamage', label: '单场最高伤害', hint: '' },
+      { key: 'remainBattleCount', label: '今日剩余场次', hint: '' },
+      { key: 'takeOverMp', label: '下场继承 MP', hint: '按队伍人数均分' },
+      { key: 'takeOverChargeCount', label: '下场继承充能', hint: '' },
+      { key: 'totalBattleCount', label: '累计战斗次数', hint: '' },
+      { key: 'maxUseMagiaCount', label: '单场最多 Magia', hint: '' },
+      { key: 'maxUseDoppelCount', label: '单场最多 Doppel', hint: '' }
+    ];
+    html += '<h3>可改字段</h3><table class="miniTable"><thead><tr>'
+      + '<th>字段</th><th>当前值</th><th>写入</th></tr></thead><tbody>';
+    FIELDS.forEach(function (f) {
+      html += '<tr><td><div>' + esc(f.label) + '</div>'
+        + '<div class="small">' + esc(f.key)
+        + (f.hint ? ' · ' + esc(f.hint) : '') + '</div></td>'
+        + '<td>' + fmt(m[f.key]) + '</td>'
+        + '<td><input type="number" min="0" value="' + esc(m[f.key] == null ? 0 : m[f.key])
+        + '" data-heart-field="' + f.key + '"> '
+        + '<button class="mini" data-heart-save="' + f.key + '">写入</button></td></tr>';
+    });
+    html += '</tbody></table>';
+    html += '<p class="small">段位与勋章由 GP / 单日伤害按游戏阈值反推，'
+      + '这里没有单独输入框——两者改了会自己跟着变，存档里不会留下与数值不符的旧段位。</p>';
+
+    html += '<div class="row">'
+      + '<button class="mini" data-heart-quick="max">按当前上限填满</button>'
+      + '<button class="mini" data-heart-quick="zero">全部清零</button>'
+      + '</div>';
+
+    return html + heartRulesHtml(battle) + '</section>';
+  }
+
+  function heartRulesHtml(battle) {
+    if (!battle) { return ''; }
+    var reset = battle.resetTime == null ? null
+      : (Math.floor(battle.resetTime / 100) + ':'
+        + ('0' + (battle.resetTime % 100)).slice(-2));
+    return '<h3>游戏内规则</h3><div class="kvList">'
+      + '<div class="kv"><span>回合上限</span><strong>' + esc(battle.limitTurn || '—')
+      + ' 回合</strong></div>'
+      + '<div class="kv"><span>每日场次</span><strong>' + esc(battle.dailyBattles || '—')
+      + ' 场</strong></div>'
+      + '<div class="kv"><span>每日重置</span><strong>' + esc(reset || '—')
+      + '（本地时间）</strong></div>'
+      + '<div class="kv"><span>GP 倍率</span><strong>' + fmt(battle.gpRate)
+      + '</strong></div>'
+      + '<div class="kv"><span>参赛条件</span><strong>'
+      + (battle.requireMain ? '通关主线小节 ' + esc(battle.requireMain) : '无')
+      + '</strong></div>'
+      + '<div class="kv"><span>交换所货币</span><strong>'
+      + esc(battle.medalItemId || '—') + '</strong></div>'
+      + '</div>'
+      + '<p class="small">胜负判定是「撑满回合」：打满 '
+      + esc(battle.limitTurn || 6) + ' 回合即胜利，不要求击杀 Boss。'
+      + '战斗只累计伤害换 GP，Boss 血量是全服/本地进度，与你这一场是否打死无关。</p>';
+  }
+
   // 分支选择：按剧情节点分组，每组是一处做选择的地方。
   // 一个 storyId 对应剧情里的一次选择，选项编号在各组之间是连续的但含义独立。
   function branchChoicesHtml(branch) {
@@ -4881,21 +5024,55 @@ function renderSectionDetail() {
       if (!d.branch && (d.quests.length || d.sections.length)) {
         evTabs.push({ id: 'quests', label: '关卡与剧情 (' + d.quests.length + ')' });
       }
+      if (d.heart) {
+        evTabs.push({ id: 'heart', label: '心魔战' });
+      }
       if (d.arena) {
         evTabs.push({ id: 'arena', label: '竞技场' });
       }
-      // 只有一个标签时不显示标签条
-      if (evTabs.length > 1) {
-        html += '<div class="row tabs">' + evTabs.map(function (t) {
-          return '<button class="mini' + (t.id === evTab ? ' on' : '') + '" data-ev-tab="'
-            + t.id + '">' + esc(t.label) + '</button>';
-        }).join('') + '</div>';
-      } else {
-        evTab = evTabs[0].id;
-      }
+      // 记住的标签必须属于当前活动：换活动后旧标签（比如分支活动的「剧情树」）
+      // 在这里不存在，下面三段渲染全落空就会留一整页空白。
+      if (!evTabs.some(function (t) { return t.id === evTab; })) { evTab = evTabs[0].id; }
+      // 标签条始终显示：只有一个标签时也留着，否则用户看不出这一页还有哪些块。
+      html += '<div class="row tabs">' + evTabs.map(function (t) {
+        return '<button class="mini' + (t.id === evTab ? ' on' : '') + '" data-ev-tab="'
+          + t.id + '">' + esc(t.label) + '</button>';
+      }).join('') + '</div>';
 
       // ---- 概览：状态 + 一键操作 + 分支选择（有的话放这里，省一个标签）
       if (evTab === 'overview') {
+        // 导航摘要：无论什么活动都在，保证概览页不会是空白页。
+        var navParts = [];
+        if (d.sections.length) {
+          navParts.push('剧情小节 ' + d.sections.filter(function (s) { return s.cleared; }).length
+            + ' / ' + d.sections.length);
+        }
+        if (d.quests.length) {
+          navParts.push('战斗 ' + qDone + ' / ' + d.quests.length);
+        }
+        if (d.branch) {
+          navParts.push('剧情节点 ' + Object.keys(d.branch.points).length);
+        }
+        if (d.activityItems.length) {
+          navParts.push('专属道具 ' + d.activityItems.length);
+        }
+        if (d.challenges.length) {
+          navParts.push('活动任务 ' + d.challenges.length);
+        }
+        if (d.heart && d.heart.joined) {
+          navParts.push('心魔战段位 ' + (d.heart.grade || '—')
+            + ' · 勋章 ' + (d.heart.emblem || '—'));
+        }
+        html += '<section class="panel"><h2>这一页有什么</h2>'
+          + (navParts.length
+            ? '<div class="row">' + navParts.map(function (t) {
+                return '<span class="tag">' + esc(t) + '</span>';
+              }).join('') + '</div>'
+            : '<p class="small">这个活动在数据包里只有活动条目本身。</p>')
+          + '<p class="small">用上面的标签切换：'
+          + evTabs.map(function (t) { return esc(t.label); }).join(' · ')
+          + '。</p></section>';
+
         if (d.branch) {
           html += '<section class="panel"><h2>剧情树概览</h2>'
             + '<p class="small">这个活动有 ' + Object.keys(d.branch.points).length
@@ -4903,15 +5080,15 @@ function renderSectionDetail() {
             + branchChoicesHtml(d.branch) + '</section>';
         }
         if (d.groups.length) {
-          html += '<section class="panel"><h2>按游戏内分组 <span class="tag">'
+          html += '<section class="panel"><h2>游戏内分组 <span class="tag">'
             + d.groups.length + ' 组</span></h2>'
             + '<p class="small">分组名取自游戏数据（每日塔按副本类型、集团战按难度档、'
-            + '分支活动按分部、魔女战按关卡类型），顺序与游戏内一致。</p>'
-            + '<p class="small">完整内容在「分组」标签页。</p></section>';
-        }
-        if (!d.branch && !d.groups.length && !d.activityItems.length) {
-          html += '<section class="panel"><h2>活动信息</h2>'
-            + '<p class="small">这个活动在数据里有小节与战斗，没有额外分组或道具。</p></section>';
+            + '分支活动按分部、魔女战按关卡类型），顺序与游戏内一致。'
+            + '每个分组下的关卡在「关卡与剧情」里按组排列。</p>'
+            + '<div class="row">' + d.groups.map(function (g) {
+                return '<span class="tag">' + esc(g.label) + ' · '
+                  + (g.quests || []).length + ' 关</span>';
+              }).join('') + '</div></section>';
         }
       }
 
@@ -4961,6 +5138,11 @@ function renderSectionDetail() {
       // ---- 关卡与剧情（同一条链路：小节=容器，关卡=进度；一起调）
       if (evTab === 'quests' && !d.branch) {
         html += eventQuestSectionHtml(d.key, d.sections, d.quests);
+      }
+
+      // ---- 心魔战
+      if (evTab === 'heart' && d.heart) {
+        html += heartStateHtml(d.heart);
       }
 
       // 竞技场：字段横跨 userArenaBattle 与 gameUser，两处都读，这里直接可改
@@ -5031,7 +5213,8 @@ function renderSectionDetail() {
         html += '</tbody></table></section>';
       }
 
-      if (!d.sections.length && !d.quests.length && !d.challenges.length && !d.arena) {
+      if (!d.sections.length && !d.quests.length && !d.challenges.length
+          && !d.arena && !d.heart) {
         html += '<section class="panel"><h2>没有独立状态字段</h2>'
           + '<p class="small">' + esc(eventFamilyLabel(d.family))
           + ' 在数据包里只有活动条目，没有小节、战斗或挑战行，存档也没有对应状态。</p></section>';
@@ -5209,6 +5392,39 @@ function renderSectionDetail() {
                   clearedCount: done, count: target }]);
         });
       });
+      // 心魔战：单字段写入
+      $('main').querySelectorAll('[data-heart-save]').forEach(function (button) {
+        button.addEventListener('click', function () {
+          var field = button.getAttribute('data-heart-save');
+          var input = button.closest('tr').querySelector('[data-heart-field]');
+          var value = readInteger(input, 0, 2147483647);
+          if (value === null) { return; }
+          var op = { op: 'heart.set', eventId: d.heart.eventId };
+          op[field] = value;
+          edit([op]);
+        });
+      });
+      // 快捷：按当前上限填满 / 全部清零
+      $('main').querySelectorAll('[data-heart-quick]').forEach(function (button) {
+        button.addEventListener('click', function () {
+          var mode = button.getAttribute('data-heart-quick');
+          var op = { op: 'heart.set', eventId: d.heart.eventId };
+          if (mode === 'zero') {
+            ['totalGp', 'totalDamage', 'maxDailyDamage', 'lastDamage', 'maxDamage',
+             'takeOverMp', 'takeOverChargeCount'].forEach(function (k) { op[k] = 0; });
+          } else {
+            var b = d.heart.battle || {};
+            var m = d.heart.member || {};
+            var top = (b.gradeLadder || []).slice(-1)[0];
+            var topEmblem = (b.emblemLadder || []).slice(-1)[0];
+            if (top) { op.totalGp = top.gp; }
+            if (topEmblem) { op.maxDailyDamage = topEmblem.damage; }
+            op.remainBattleCount = b.dailyBattles || 3;
+            op.takeOverMp = m.takeOverMp || 0;
+          }
+          edit([op]);
+        });
+      });
       $('main').querySelectorAll('[data-chal-fill]').forEach(function (button) {
         button.addEventListener('click', function () {
           var id = button.getAttribute('data-chal-fill');
@@ -5307,7 +5523,7 @@ function renderSectionDetail() {
         b.addEventListener('click', function () {
           S.eventSel = b.getAttribute('data-event-open');
           S.branchPoint = null;
-          S.evTab = 'tree';
+          S.evTab = null;   // 交给详情页按活动实际有的标签选默认
           render();
         });
       });

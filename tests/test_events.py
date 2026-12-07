@@ -57,8 +57,11 @@ def main():
     events = catalog["events"]
 
     # ---- 目录完整性
-    check("活动数量", len(events) == 181, str(len(events)))
-    check("小节总数", catalog["counts"]["sections"] == 771, str(catalog["counts"]["sections"]))
+    # 心魔战 2036 / 2039 是两份独立数据（不在 group-battle-periods.json 里），
+    # 补进来后 181 → 183。
+    check("活动数量", len(events) == 183, str(len(events)))
+    # 2036 / 2039 各带一个小节，771 → 773
+    check("小节总数", catalog["counts"]["sections"] == 773, str(catalog["counts"]["sections"]))
     no_name = [e["key"] for e in events if not e.get("name")]
     check("每个活动都有名字", not no_name, str(no_name[:4]))
     bad_section = [s["id"] for e in events for s in e["sections"] if not s.get("label")]
