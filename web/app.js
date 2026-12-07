@@ -3865,7 +3865,9 @@ function renderCharaDetail() {
                 + '<div class="row"><button class="mini" data-add>添加</button></div>'
               : '<div class="row"><span class="tag warn">缺成长数据</span></div>',
             '<span class="tag">' + esc(row.rank || '') + '</span>'
-              + (row.ownedCount ? '<span class="tag ok">已有 ' + row.ownedCount + '</span>' : '')
+              + (row.ownedCount
+                ? '<span class="tag ok" data-owned-tag="1">已有 ' + row.ownedCount + '</span>'
+                : '<span class="tag ok" data-owned-tag="1" hidden>已有 0</span>')
           );
         });
         return html + '</div>';
@@ -3932,12 +3934,54 @@ function renderCharaDetail() {
         }
         host.querySelectorAll('[data-add]').forEach(function (button, index) {
           button.addEventListener('click', function (event) {
+            // 不让外层的委托把弹窗关掉：可以连着加同一支结晶的多份。
+            event.preventDefault();
+            event.stopPropagation();
             var tileEl = button.closest('.tile');
             var level = readInteger(tileEl.querySelector('[data-lv]'));
-            if (level === null) { event.preventDefault(); return; }
+            if (level === null) { return; }
             var lb = readInteger(tileEl.querySelector('[data-lb]'));
-            if (lb === null) { event.preventDefault(); return; }
-            edit([{ op: 'piece.add', pieceId: rows[index].pieceId, level: level, lbCount: lb }]);
+            if (lb === null) { return; }
+            var row = rows[index];
+            // 记下当前滚动位置，加完之后放回去——弹窗内容会被重画
+            var body = $('modalBody');
+            var scrollTop = body.scrollTop;
+            button.disabled = true;
+            button.textContent = '添加中…';
+
+            function restoreButton() {
+              button.disabled = false;
+              button.textContent = '添加';
+              body.scrollTop = scrollTop;
+            }
+
+            edit([{ op: 'piece.add', pieceId: row.pieceId, level: level, lbCount: lb }],
+              function () {
+                // 只更新这一张卡片上的「已有 N」，不整块重画：
+                // 列表、筛选、页码、滚动位置全部原样保留，可以接着加下一份。
+                var added = (row.ownedCount || 0) + 1;
+                row.ownedCount = added;
+                var tags = tileEl.querySelector('.tags');
+                if (tags) {
+                  var existing = tags.querySelector('[data-owned-tag]');
+                  if (existing) {
+                    existing.textContent = '已有 ' + added;
+                    existing.hidden = false;
+                  } else {
+                    var tag = document.createElement('span');
+                    tag.className = 'tag ok';
+                    tag.setAttribute('data-owned-tag', '1');
+                    tag.textContent = '已有 ' + added;
+                    tags.appendChild(tag);
+                  }
+                }
+                restoreButton();
+                return Promise.resolve();
+              }).then(function () {
+                // edit() 在 noop / 失败时会提前返回，按钮不能一直停在「添加中…」
+                if (button.disabled) { restoreButton(); }
+                return true;
+              });
           });
         });
       }
@@ -6202,10 +6246,15 @@ function renderSectionDetail() {
       if (event.target === $('modal')) { closeModal(); }
     });
     document.addEventListener('keydown', dialogKeys);
-    // 选中条目后立即收起选择器（委托一次，picker 重开不会叠加监听）。
+    // 选中条目后收起选择器（委托一次，picker 重开不会叠加监听）。
+    //
+    // 记忆结晶的「添加」不在这里关：同一支结晶可以连着加多份，
+    // 加一份就关窗会逼用户反复重开，筛选条件全部作废。
+    // 那一处在点击时 preventDefault，由自己控制窗口去留。
     $('modalBody').addEventListener('click', function (event) {
       var target = event.target;
-      if (!event.defaultPrevented && target && target.closest && target.closest('[data-add], [data-add-chara]')) { closeModal(); }
+      if (event.defaultPrevented) { return; }
+      if (target && target.closest && target.closest('[data-add], [data-add-chara]')) { closeModal(); }
     });
 
     $('btnPick').addEventListener('click', function () {
