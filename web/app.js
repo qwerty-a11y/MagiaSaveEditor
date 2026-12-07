@@ -1451,6 +1451,7 @@
         + '<div class="toolbar"><span class="small">' + esc(nav.timelineLabel || nav.timelineKey) + '</span>'
         + '<input type="text" data-tl-filter placeholder="筛选这个活动的道具" value="'
         + esc(page.q || '') + '">'
+        + '<button class="mini" type="button" data-tl-filter-go="1">搜索</button>'
         + '<select data-sort><option value="qty">按数量</option><option value="name">按名称</option>'
         + '<option value="id">按 ID</option></select>'
         + '<span class="spacer"></span><span class="small">' + rows.length + ' 种道具</span></div>';
@@ -1468,11 +1469,22 @@
       bindItemActionBar(scope, scope);
       var filter = $('main').querySelector('[data-tl-filter]');
       if (filter) {
-        filter.addEventListener('keydown', function (event) {
-          if (event.key !== 'Enter') { return; }
+        function applyTimelineFilter() {
           S.page.items = { offset: 0, q: filter.value, sort: 'id' };
           render();
+        }
+        filter.addEventListener('keydown', function (event) {
+          if (event.key !== 'Enter') { return; }
+          event.preventDefault();
+          applyTimelineFilter();
         });
+        var filterGo = $('main').querySelector('[data-tl-filter-go]');
+        if (filterGo) {
+          filterGo.addEventListener('click', function () {
+            applyTimelineFilter();
+            if (filter.blur) { filter.blur(); }
+          });
+        }
       }
       $('main').querySelectorAll('[data-res-arena-save]').forEach(function (button) {
         button.addEventListener('click', function () {
@@ -1553,7 +1565,8 @@
     return paintCurrent(api('/api/view/items-families?scope=' + scope), function (data) {
       var html = itemActionBar(scope, 'family')
         + '<div class="toolbar">' + itemCrumb()
-        + '<input type="text" data-global-search placeholder="全局搜索道具（名称 / itemId），回车确认">'
+        + '<input type="text" data-global-search placeholder="全局搜索道具（名称 / itemId）">'
+        + '<button class="mini" type="button" data-global-search-go="1">搜索</button>'
         + '<select data-scope><option value="player">玩家可见道具</option>'
         + '<option value="all">全部（含内部道具）</option></select>'
         + '<span class="spacer"></span>'
@@ -1581,14 +1594,26 @@
       }
       var globalSearch = $('main').querySelector('[data-global-search]');
       if (globalSearch) {
-        globalSearch.addEventListener('keydown', function (event) {
-          if (event.key !== 'Enter') { return; }
+        // 回车和按钮共用同一个提交动作；移动端软键盘不保证有回车键。
+        function runGlobalSearch() {
           var term = globalSearch.value.trim();
           if (!term) { return; }
           S.itemsNav = { family: null, group: null, scope: scope, search: term };
           S.page.items = { offset: 0, q: term, sort: 'id' };
           render();
+        }
+        globalSearch.addEventListener('keydown', function (event) {
+          if (event.key !== 'Enter') { return; }
+          event.preventDefault();
+          runGlobalSearch();
         });
+        var globalGo = $('main').querySelector('[data-global-search-go]');
+        if (globalGo) {
+          globalGo.addEventListener('click', function () {
+            runGlobalSearch();
+            if (globalSearch.blur) { globalSearch.blur(); }
+          });
+        }
       }
       $('main').querySelectorAll('[data-family]').forEach(function (tile) {
         tile.addEventListener('click', function () {
@@ -4711,6 +4736,8 @@ function renderSectionDetail() {
         + '<td class="small">' + esc(item.desc || '—') + '</td>'
         + '<td><input class="num" type="number" min="0" data-ai-item="'
         + esc(item.itemId) + '" value="' + esc(item.have) + '">'
+        + ' <button class="mini" type="button" data-ai-item-save="'
+        + esc(item.itemId) + '">写入</button>'
         + ' <span class="small">' + esc(item.unit || '') + '</span></td></tr>';
     });
     return html + '</tbody></table></section>';
@@ -5015,6 +5042,8 @@ function renderSectionDetail() {
         + '<td class="num small">' + esc(item.quantity == null ? '—' : item.quantity) + '</td>'
         + '<td><input class="num" type="number" min="0" data-bt-item="'
         + esc(item.itemId) + '" value="' + esc(item.have) + '">'
+        + ' <button class="mini" type="button" data-bt-item-save="'
+        + esc(item.itemId) + '">写入</button>'
         + ' <span class="small">' + esc(item.unit || '') + '</span></td></tr>';
     });
     return html + '</tbody></table></section>';
@@ -5470,7 +5499,9 @@ function renderSectionDetail() {
       });
       // 单节点通关 / 回退
       bindBranchSideButtons(d.branch);
-      // 活动道具数量（所有活动都有）
+      // 活动道具数量：点「写入」或回车提交。
+      // 不用隐式 change 提交——失焦就生效在前端没有任何提示，
+      // 用户不知道自己改了到底算不算数；触摸设备上更是看不出来。
       $('main').querySelectorAll('[data-ai-item]').forEach(function (input) {
         function commitActivityItem() {
           var want = Number(input.value);
@@ -5478,12 +5509,15 @@ function renderSectionDetail() {
           edit([{ op: 'branch.item', itemId: input.getAttribute('data-ai-item'),
                   quantity: Math.floor(want) }]);
         }
-        input.addEventListener('change', commitActivityItem);
+        var go = input.parentNode.querySelector('[data-ai-item-save]');
+        if (go) { go.addEventListener('click', commitActivityItem); }
         input.addEventListener('keydown', function (ev) {
-          if (ev.key === 'Enter') { commitActivityItem(); }
+          if (ev.key !== 'Enter') { return; }
+          ev.preventDefault();
+          commitActivityItem();
         });
       });
-      // 道具数量：失焦或回车时提交
+      // 分支道具数量：同上
       $('main').querySelectorAll('[data-bt-item]').forEach(function (input) {
         function commit() {
           var want = Number(input.value);
@@ -5491,9 +5525,12 @@ function renderSectionDetail() {
           edit([{ op: 'branch.item', itemId: input.getAttribute('data-bt-item'),
                   quantity: Math.floor(want) }]);
         }
-        input.addEventListener('change', commit);
+        var go = input.parentNode.querySelector('[data-bt-item-save]');
+        if (go) { go.addEventListener('click', commit); }
         input.addEventListener('keydown', function (ev) {
-          if (ev.key === 'Enter') { commit(); }
+          if (ev.key !== 'Enter') { return; }
+          ev.preventDefault();
+          commit();
         });
       });
       // 首次渲染时若已选中节点，把侧栏填上（后续点击走局部刷新）
