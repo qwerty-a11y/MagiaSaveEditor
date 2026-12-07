@@ -4643,11 +4643,12 @@ function renderSectionDetail() {
     var html = '';
     groups.forEach(function (g, index) {
       var label = (g.storyTitle ? g.storyTitle + ' · ' : '') + (g.title || '');
-      var isFirst = index === 0;
       // data-key 与 openState 的 key 必须完全一致，否则 bindTree 记的和读的对不上
       var groupKey = 'btChoice' + g.key;
+      // 默认全部收起：展开状态交给用户决定并记住，
+      // 不按位置给谁开绿灯（否则「第一组展开」会一直被当成默认）。
       html += '<details class="tree" data-key="' + esc(groupKey) + '"'
-        + openState('eventChoice', groupKey, isFirst) + '>'
+        + openState('eventChoice', groupKey, false) + '>'
         + '<summary><b>' + esc(label || ('#' + g.questBattleId)) + '</b> '
         + '<span class="small">选项 ' + g.choices.length
         + (g.chosen.length ? ' · 已选 ' + g.chosen.length : ' · 未选')
@@ -4809,7 +4810,7 @@ function renderSectionDetail() {
       var doneCount = rows.filter(function (q) { return q.cleared; }).length;
       var title = sec.label || rows[0].label || ('#' + sid);
       html += '<details class="tree" data-key="evSec' + esc(sid) + '"'
-        + openState('eventQuest', sid, index === 0) + '>'
+        + openState('eventQuest', sid, false) + '>'
         + '<summary><b>' + esc(title) + '</b> '
         + '<span class="small">' + (sec.group ? esc(sec.group) + ' · ' : '')
         + '关卡 ' + doneCount + '/' + rows.length
