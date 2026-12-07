@@ -5053,7 +5053,16 @@ class Editor:
         return {"questBattleId": quest_id, "changed": []}
 
     def _op_event_sectionSet(self, profile, op, _force, extra):
-        """单个剧情小节：通关状态与可挑战状态。"""
+        """单个剧情小节：通关状态与可挑战状态。
+
+        小节的 cleared 不是独立开关。游戏在 settlement.js:1413 completeSection()
+        里按「该小节的判据战斗全部通关」推导它，单靠写小节行会得到
+        「小节已通、里面 0/3 关」这种存档里不可能出现的组合，界面看着就像
+        按钮没生效。所以这里改成连动：全通则把该节战斗一起标通（并补首通
+        奖励与三条任务条件），回退则一起退回并清零次数。
+
+        canPlay 仍然单独可写：它是「解锁」而不是「进度」。
+        """
         key = op.get("key")
         section_id = _int(op.get("sectionId"), "sectionId", 1, 2 ** 31 - 1)
         entry = self._event_entry(key)
@@ -5066,13 +5075,33 @@ class Editor:
                                          can_play=bool(op.get("canPlay", True)))
         stamp = self.stamp()
         changed = []
+        battles = 0
         if "cleared" in op:
             value = bool(op.get("cleared"))
+            quest_ids = [int(q.get("id")) for q in (entry or {}).get("quests") or []
+                         if q.get("section") is not None
+                         and int(q.get("section")) == section_id]
+            # 该节下的战斗一起动：小节通关 == 这些战斗都通关。
+            # 走 ProgressBoard.set_quest（战斗行的唯一写入口），
+            # 「通关即三星」以及补建缺行都在那里，这里不再写第二遍。
+            if quest_ids:
+                board = self.progress(profile)
+                for quest_id in quest_ids:
+                    if board.quest(quest_id) is None:
+                        board.set_quest(quest_id, cleared=False, create=True)
+                    before = (board.quest(quest_id) or {}).get("cleared")
+                    if bool(before) != value:
+                        board.set_quest(quest_id, cleared=value,
+                                        clear_count=0 if value is False else None)
+                        battles += 1
+                extra.add("state.userQuestBattleList")
             if bool(row.get("cleared")) != value:
                 row["cleared"] = value
                 row["clearedAt"] = stamp if value else None
                 if value:
                     row["canPlay"] = True
+                changed.append("cleared")
+            elif battles:
                 changed.append("cleared")
         if "canPlay" in op:
             value = bool(op.get("canPlay"))
@@ -5081,7 +5110,7 @@ class Editor:
                 changed.append("canPlay")
         if changed:
             extra.add("state.userSectionList")
-        return {"sectionId": section_id, "changed": changed}
+        return {"sectionId": section_id, "changed": changed, "quests": battles}
 
     def _op_event_groupSet(self, profile, op, _force, extra):
         """按分组批量设置：group 是活动内的分组标签（如「挑战」「HARD」「２部」）。"""

@@ -5069,8 +5069,10 @@ function renderSectionDetail() {
       var sec = bySection[sid] || {};
       var doneCount = rows.filter(function (q) { return q.cleared; }).length;
       var title = sec.label || rows[0].label || ('#' + sid);
+      // data-key 与 openState 必须用同一个键，否则 bindTree 写进去的状态永远读不到
+      // （原来是 data-key="evSec<sid>" 写、openState('eventQuest', sid) 读，永远不匹配）。
       html += '<details class="tree" data-key="evSec' + esc(sid) + '"'
-        + openState('eventQuest', sid, false) + '>'
+        + openState('eventQuest', 'evSec' + sid, false) + '>'
         + '<summary><b>' + esc(title) + '</b> '
         + '<span class="small">' + (sec.group ? esc(sec.group) + ' · ' : '')
         + '关卡 ' + doneCount + '/' + rows.length

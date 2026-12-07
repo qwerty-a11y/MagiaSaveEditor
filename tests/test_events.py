@@ -171,12 +171,33 @@ def main():
     others = [q for q in detail["quests"] if q["questBattleId"] != quest_id]
     check("单项操作不波及其他战斗", all(not q["cleared"] for q in others))
 
+    # ---- 小节级联（放在分组测试之前，避免污染分组断言）
+    # 小节通关必须连带该节战斗通关。游戏在 settlement.js:1413 completeSection()
+    # 按「判据战斗全部通关」推导小节，单独置小节 cleared 会造出
+    # 「小节已通、里面 0/N 关」这种存档里不可能有的组合，界面上就表现为按钮无效。
     section_id = detail["groups"][0]["sections"][0]["sectionId"]
     ed.apply([{"op": "event.sectionSet", "key": "daily-tower:1010",
                "sectionId": section_id, "cleared": True}])
     detail = ed.event_detail("daily-tower:1010")
     section = next(s for s in detail["sections"] if s["sectionId"] == section_id)
     check("单项小节写入", section["cleared"] and section["canPlay"])
+    in_section = [q for q in detail["quests"] if q.get("sectionId") == section_id]
+    check("小节通关连带下属战斗",
+          in_section and all(q["cleared"] for q in in_section),
+          "%d/%d" % (sum(1 for q in in_section if q["cleared"]), len(in_section)))
+    # 回退方向同样要连带退回，并且次数清零
+    ed.apply([{"op": "event.sectionSet", "key": "daily-tower:1010",
+               "sectionId": section_id, "cleared": False}])
+    detail = ed.event_detail("daily-tower:1010")
+    in_section = [q for q in detail["quests"] if q.get("sectionId") == section_id]
+    check("小节回退连带下属战斗",
+          in_section and all(not q["cleared"] and not q["clearCount"] for q in in_section),
+          str([(q["cleared"], q["clearCount"]) for q in in_section][:3]))
+    # 回到分组测试需要的初始态：只有刚才那 1 场战斗已通
+    ed.apply([{"op": "event.reset", "key": "daily-tower:1010", "scope": "all"}])
+    ed.apply([{"op": "event.questSet", "key": "daily-tower:1010",
+               "questBattleId": quest_id, "cleared": True, "clearCount": 4,
+               "rewardDone": True, "missions": ["CLEARED", "NONE", "CLEARED"]}])
 
     # ---- 分组编辑
     ed.apply([{"op": "event.groupSet", "key": "daily-tower:1010",
