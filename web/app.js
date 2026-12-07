@@ -236,8 +236,63 @@
     });
   }
 
+  // ------------------------------------------------------------ 未提交输入的保全
+  //
+  // 编辑后有些页面要整块重绘（推导值太多，细粒度同步不可靠）。
+  // 重绘会冲掉用户正在填但还没点「应用」的输入框。
+  // 这里在重绘前把「改过但没提交」的值记下来，重绘后按同样的键写回去。
+  //
+  // 键用输入框所属行上的 data-spec（里面是 op + 字段），重绘前后一致；
+  // 不能用数组下标，行序可能变。
+
+  function inputKeepKey(node) {
+    var row = node.closest('[data-spec]');
+    if (row) {
+      return 'spec:' + row.getAttribute('data-spec');
+    }
+    // 没有 spec 的输入框用它在表单里的顺序 + 标签兜底
+    var label = '';
+    var wrap = node.closest('label') || node.parentNode;
+    if (wrap) {
+      var lab = wrap.querySelector('label');
+      if (lab) { label = lab.textContent.trim(); }
+    }
+    return 'pos:' + (node.getAttribute('data-keep') || '') + '|' + label;
+  }
+
+  function snapshotDirtyInputs() {
+    var out = [];
+    $('main').querySelectorAll('input[data-field], input[data-keep], select[data-field]').forEach(function (node) {
+      var initial = node.getAttribute('data-initial');
+      if (initial === null) {
+        // 首次见到这个框：把当前值记成初始值
+        node.setAttribute('data-initial', node.value);
+        return;
+      }
+      if (String(node.value) === String(initial)) { return; }
+      out.push({ key: inputKeepKey(node), value: node.value });
+    });
+    return out;
+  }
+
+  function restoreDirtyInputs(saved) {
+    if (!saved || !saved.length) { return; }
+    $('main').querySelectorAll('input[data-field], input[data-keep], select[data-field]').forEach(function (node) {
+      var key = inputKeepKey(node);
+      for (var i = 0; i < saved.length; i++) {
+        if (saved[i].key !== key) { continue; }
+        if (String(node.value) !== String(saved[i].value)) { node.value = saved[i].value; }
+        break;
+      }
+    });
+  }
+
   function render() {
     var epoch = ++renderEpoch;
+    // 同一视图重绘时，把用户改过但没提交的输入值带过去。
+    // 换视图（页签/详情切换）时不带，那些框本来就是新的。
+    var keepKeyNow = viewKey();
+    var savedInputs = (SCROLL.key === keepKeyNow) ? snapshotDirtyInputs() : [];
     if (!S.status || !S.status.loaded) {
       $('main').innerHTML = '<div class="empty" id="emptyHint">请先打开一个存档 zip。</div>';
       return;
@@ -268,7 +323,9 @@
       default: task = Promise.resolve();
     }
     return task.then(function () {
-      if (epoch === renderEpoch) { restoreScroll(epoch); }
+      if (epoch !== renderEpoch) { return; }
+      restoreDirtyInputs(savedInputs);
+      restoreScroll(epoch);
     }, function (error) {
       if (epoch !== renderEpoch) { return; }
       host.innerHTML = '<div class="empty">加载失败：' + esc(error.message) + '</div>';
@@ -5020,6 +5077,9 @@ function renderSectionDetail() {
           render();
         });
       });
+      // 分支选择的 details 也要记录展开状态，否则重绘后总是回到默认
+      bindTree('eventChoice');
+      bindTree('eventQuest');
       bindBranchTreeNodes(d.branch);
       // 选分支
       $('main').querySelectorAll('[data-bt-choice]').forEach(function (b) {
