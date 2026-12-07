@@ -5966,7 +5966,9 @@ function renderSectionDetail() {
       data.groups.forEach(function (group) {
         html += '<section class="panel"><h2>' + esc(group.label) + ' <span class="small">（'
           + group.total + ' 条 · ' + esc(group.table) + '）</span></h2>'
-          + '<div class="toolbar"><button data-fill="' + esc(group.table) + '">按目标补满</button>'
+          + '<div class="toolbar">'
+          + '<button data-fill="' + esc(group.table) + '">全部达成</button>'
+          + '<button data-claim="' + esc(group.table) + '">全部领取</button>'
           + '<button data-zero="' + esc(group.table) + '">全部清零</button></div>'
           + '<table><thead><tr><th>条件</th><th>目标</th><th>当前值</th><th>写入</th>'
           + '<th>达成标志</th><th>领取标志</th></tr></thead><tbody>';
@@ -6024,10 +6026,18 @@ function renderSectionDetail() {
           edit([op]);
         });
       });
+      // 全部达成：次数补到目标，并补达成时间戳
       $('main').querySelectorAll('[data-fill]').forEach(function (button) {
         button.addEventListener('click', function () {
           edit([{ op: 'challenge.clear', table: button.getAttribute('data-fill'),
-            clearedCount: 1, byTarget: true }]);
+            clearedCount: 1, byTarget: true, stamp: 'clearedAt' }]);
+        });
+      });
+      // 全部领取：先达成，再补领取时间戳
+      $('main').querySelectorAll('[data-claim]').forEach(function (button) {
+        button.addEventListener('click', function () {
+          edit([{ op: 'challenge.clear', table: button.getAttribute('data-claim'),
+            clearedCount: 1, byTarget: true, stamp: 'receivedAt' }]);
         });
       });
       $('main').querySelectorAll('[data-zero]').forEach(function (button) {

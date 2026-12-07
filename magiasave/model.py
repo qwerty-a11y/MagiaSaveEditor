@@ -6475,6 +6475,15 @@ class Editor:
             raise ValidationError("未知挑战表: %r" % (table,), code="invalid_value")
         key = groups[table]
         by_target = bool(op.get("byTarget"))
+        # stamp 决定补哪个时间戳：
+        #   None        只补 clearedAt（默认，"达成"）
+        #   'clearedAt' 补达成时间
+        #   'receivedAt' 补领取时间，并连带补达成时间——游戏里领取前必须先达成
+        #               （missions.js:47 没有 clearedAt 就判未达成）
+        stamp = op.get("stamp")
+        if stamp not in (None, "clearedAt", "receivedAt"):
+            raise ValidationError("stamp 只能是 clearedAt / receivedAt",
+                                  code="invalid_value")
         catalog = self.challenge_catalog()
         count = op.get("clearedCount")
         count = 1 if count is None else _int(count, "clearedCount", 0, 2 ** 53 - 1)
@@ -6493,9 +6502,15 @@ class Editor:
             # 清零必须连完成标志一起清：这三个字段里真正决定「是否达成」的是
             # clearedAt / receivedAt（missions.js:47），只把次数写 0 是无效的。
             if value > 0:
+                now = self.stamp()
+                # 达成时间：没有就补上（已有历史时间戳则保留，那是真实记录）
                 if "clearedAt" not in row:
-                    row["clearedAt"] = self.stamp()
+                    row["clearedAt"] = now
                     extra.add(base + ".clearedAt")
+                # 领取时间：全部领取时才写，且必须先有达成（这里上面已经补过）
+                if stamp == "receivedAt" and "receivedAt" not in row:
+                    row["receivedAt"] = now
+                    extra.add(base + ".receivedAt")
             else:
                 for field in ("clearedAt", "receivedAt"):
                     if field in row:
