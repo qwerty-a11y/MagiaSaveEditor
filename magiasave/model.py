@@ -2539,23 +2539,21 @@ class Editor:
         rows.sort(key=lambda row: (row.get("partNo") or 0, row.get("chapterId") or 0))
         return {"total": len(rows), "rows": rows}
 
-    def _op_section_clear(self, profile, op, _force, extra):
-        """一个小节的通关状态（连带它的任务）。"""
+    def _detail_section(self, op):
         section_id = _int(op.get("sectionId"), "sectionId", 1)
-        cleared = _bool(op.get("cleared"), "cleared")
-        meta = self._story_meta(section_id)
-        if not meta:
-            raise ValidationError("找不到小节: %r" % (section_id,), code="path_missing")
-        board = self.progress(profile)
-        touched = 0
-        if board.set_section(section_id, cleared=cleared, can_play=True if cleared else None):
-            touched += 1
-        for qid in meta.get("questBattleIds") or []:
-            if board.set_quest(int(qid), cleared=cleared):
-                touched += 1
-        extra.add("state.userSectionList")
-        extra.add("state.userQuestBattleList")
-        return {"sectionId": section_id, "cleared": cleared, "touched": touched}
+        node = self.chapter_graph.dep.section(section_id) or {}
+        if (not node.get("chapterId") or node.get("eventId")
+                or node.get("questType") not in ("MAIN", "SUB")):
+            raise ValidationError("找不到章节小节: %r" % section_id, code="path_missing")
+        return section_id
+
+    def _op_section_clear(self, profile, op, _force, extra):
+        """详情与小节列表走同一套通关判据，不能把 HARD 当作通关条件。"""
+        section_id = self._detail_section(op)
+        edit = {"op": "section.set", "sectionId": section_id,
+                "cleared": _bool(op.get("cleared"), "cleared")}
+        return self._op_section_set(profile, edit, _force, extra)
+
     def _story_graph(self, data):
         by_section = data.get("bySection") or {}
         successors = {}
@@ -2647,55 +2645,42 @@ class Editor:
         }
 
     def _op_story_unlock(self, profile, op, _force, extra):
-        """解锁这一节：把它之前的所有前置小节一起解锁并通关。"""
-        section_id = _int(op.get("sectionId"), "sectionId", 1)
-        data = self.unlocks_catalog()
-        by_section, prereq, _successors = self._story_graph(data)
-        if str(section_id) not in by_section:
-            raise ValidationError("没有这一节的解锁数据", code="path_missing")
-        needed, stack = set(), [section_id]
-        while stack:
-            sid = stack.pop()
-            for dep in prereq.get(str(sid)) or []:
-                dep = int(dep)
-                if dep not in needed:
-                    needed.add(dep)
-                    stack.append(dep)
-        stamp = self.stamp()
-        order = self._chapter_topology(data, sorted(needed | {section_id}))
-        for sid in order:
-            self._ensure_section(profile, sid, True, stamp)
-            for qid in (by_section.get(str(sid)) or {}).get("requiredQuestIds") or []:
-                self._ensure_quest(profile, qid, True, stamp)
-        extra.add("state.userSectionList")
-        extra.add("state.userQuestBattleList")
+        """补前置，不替本话通关，也不清掉本话已完成的战斗。"""
+        sid = self._detail_section(op)
+        graph = self.chapter_graph
+        for parent in graph.section_requires(sid):
+            edit = {"op": "section.set", "sectionId": int(parent), "cleared": True}
+            self._op_section_set(profile, edit, _force, extra)
+        self._section_row_or_create(profile, sid, op, extra)
 
     def _op_story_lock(self, profile, op, _force, extra):
-        """锁定这一节：后续全部锁定，并把前一关设为未通关。"""
-        section_id = _int(op.get("sectionId"), "sectionId", 1)
-        data = self.unlocks_catalog()
-        if section_id in self._story_group_roots(data):
+        """锁定只撤本话及其后继。入口由前置的末场普通战决定。"""
+        sid = self._detail_section(op)
+        if sid in self._story_group_roots(self.unlocks_catalog()):
             raise ValidationError("每一套剧情的第一话不能锁定", code="root_section_locked")
-        by_section, prereq, _successors = self._story_graph(data)
-        if str(section_id) not in by_section:
-            raise ValidationError("没有这一节的解锁数据", code="path_missing")
-        following, stack = set(), [section_id]
-        while stack:
-            sid = stack.pop()
-            for child in (by_section.get(str(sid)) or {}).get("unlockSections") or []:
-                child = int(child)
-                if child not in following:
-                    following.add(child)
-                    stack.append(child)
-        stamp = self.stamp()
-        for sid in sorted(following | {section_id}):
-            self._ensure_section(profile, sid, False, stamp, can_play=False)
-            for qid in (by_section.get(str(sid)) or {}).get("requiredQuestIds") or []:
-                self._ensure_quest(profile, qid, False, stamp)
-        for dep in prereq.get(str(section_id)) or []:
-            self._ensure_section(profile, int(dep), False, stamp)
-        extra.add("state.userSectionList")
-        extra.add("state.userQuestBattleList")
+        board = self.progress(profile)
+        graph = self.chapter_graph
+        if board.section(sid) is None:
+            return
+        before = graph.completion_map(board.cleared_sections())
+        pending, removed = [sid], set()
+        while pending:
+            child = int(pending.pop())
+            if child in removed or graph.chapter_of_section(child) is None:
+                continue
+            removed.add(child)
+            pending.extend(graph.section_required_by(child))
+        for child in removed:
+            board.drop_story(child)
+        for parent in graph.section_requires(sid):
+            # 不以最后一个战斗 ID 为准：交错排列的最后一场可能是 HARD。
+            required = board._clear_predicate(parent)
+            if required and all((board.quest(q) or {}).get("cleared") for q in required):
+                board.set_quest(required[-1], cleared=False, create=False)
+            board.set_section(parent, cleared=False, create=False)
+        after = graph.completion_map(board.cleared_sections())
+        board._sync_chapters({cid: done for cid, done in after.items() if done != before.get(cid)})
+        extra.update(("state.userSectionList", "state.userQuestBattleList", "state.userChapterList"))
 
     def unlocks_catalog(self):
         return self._data("unlocks.json", {"bySection": {}, "prerequisites": {}, "chapters": {}})
@@ -2851,25 +2836,6 @@ class Editor:
             data["createdAt"] = stamp
         return data
 
-    def _ensure_section(self, profile, section_id, cleared, stamp, can_play=None,
-                        extra=None):
-        board = self.progress(profile, stamp)
-        want_play = can_play
-        if want_play is None:
-            want_play = True if cleared else None
-        changed = board.set_section(section_id, cleared=cleared, can_play=want_play)
-        if changed and extra is not None:
-            extra.add("state.userSectionList")
-        return changed
-
-    def _ensure_quest(self, profile, quest_id, cleared, stamp, extra=None,
-                      missions=None):
-        board = self.progress(profile, stamp)
-        changed = board.set_quest(quest_id, cleared=cleared, missions=missions,
-                                  clear_count=(1 if cleared else 0) if cleared else None)
-        if changed and extra is not None:
-            extra.add("state.userQuestBattleList")
-        return changed
     def _op_chapter_clear(self, profile, op, _force, extra):
         """整章通关 / 回退。
 
