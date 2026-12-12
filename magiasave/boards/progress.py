@@ -828,7 +828,11 @@ class ProgressBoard:
             if row is None:
                 if not done:
                     continue
-                row = {CHAPTER_KEY: chapter_id, "cleared": False}
+                owner = (self.store.state.get("gameUser") or {}).get("userId")
+                if not isinstance(owner, str) or not owner.strip():
+                    from ..errors import ValidationError
+                    raise ValidationError("缺少当前存档的玩家标识", code="missing_chapter_owner")
+                row = {CHAPTER_KEY: chapter_id, "userId": owner, "cleared": False}
                 if self.stamp:
                     row["createdAt"] = self.stamp
                 self.chapter_rows().append(row)

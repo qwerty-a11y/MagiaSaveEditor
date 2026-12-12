@@ -357,6 +357,8 @@ class Editor:
                 state, graph=self.chapter_graph,
                 baseline=(getattr(self, "_tx_baseline", None) or self._session_baseline),
                 stamp=stamp or self.stamp(), profile=profile)
+            # 删除时板块需要按主数据识别同角色以前的星级。
+            built["chara"].masters = self.masters
             self._board_cache = (state, built)
         boards = self._board_cache[1]
         stamp = stamp or self.stamp()
@@ -826,6 +828,20 @@ class Editor:
         """一张卡的白板战力：attack + defense + hp（游戏里 totalForces 的增量基准）。"""
         return sum(int((card or {}).get(key) or 0) for key in ("attack", "defense", "hp"))
 
+    def _card_contribution(self, card):
+        """只计当前卡的贡献；精神强化另计，已退役的星级不重复计入。"""
+        rules = self.awakening_catalog()
+        per_revision = int((rules.get("limitBreak") or {}).get("forcePerRevision") or 500)
+        per_slot = int((rules.get("awakening") or {}).get("forcePerSlot") or 200)
+        slots = sum(card.get("customized%d" % i) is True for i in range(1, 7))
+        return (self._card_force_sum(card) + per_slot * slots
+                + per_revision * int(card.get("revision") or 0)
+                + 300 * (int(card.get("magiaLevel") or 1) - 1))
+
+    def _is_current_card(self, profile, card):
+        return any(row.get("userCardId") == card["id"]
+                   for row in self.board("chara", profile).all_rows())
+
     def _sync_forces(self, profile, delta, extra=None):
         """把白板变化量同步进 userTotalForces，保证增量恒为 0（避免结算负增量 409）。
 
@@ -936,6 +952,16 @@ class Editor:
             },
         }
 
+    def _spirit_cell_force(self, cell):
+        kind = cell.get("type")
+        if kind == "SKILL":
+            return 100
+        if kind not in self.SPIRIT_FIELDS:
+            return 0
+        if kind.startswith("DISK_"):
+            return 100
+        return cell.get("value") if isinstance(cell.get("value"), int) else 0
+
     def _spirit_apply(self, profile, chara_row, extra):
         """照 mental-enhancement.js summary() 重算 addend*、emotionSkillList 与 emotionSkillIds。"""
         catalog = self.spirit_catalog()
@@ -947,18 +973,17 @@ class Editor:
         force = 0
         for row in board.cells("spirit", chara_id):
             cell = cells.get(str(row.get("charaEnhancementCellId"))) or {}
+            force += self._spirit_cell_force(cell)
             kind = cell.get("type")
             value = cell.get("value") if isinstance(cell.get("value"), int) else 0
             field = self.SPIRIT_FIELDS.get(kind)
             if field:
                 totals[field] += value
-                force += 100 if str(kind).startswith("DISK_") else value
             elif kind == "SKILL":
                 skill = cell.get("skill") or {}
                 if skill.get("id") is not None:
                     skill_defs.append(copy.deepcopy(skill.get("definition") or {}))
                     skill_ids.append(str(skill.get("id")))
-                force += 100
         index = profile["state"]["userCharaList"].index(chara_row)
         for field, value in totals.items():
             chara_row[field] = value
@@ -1041,6 +1066,7 @@ class Editor:
             })
         extra.add("state.userCharaEnhancementCellList")
         force = self._spirit_apply(profile, chara_row, extra)
+        self._sync_forces(profile, sum(self._spirit_cell_force(c) for c in ordered), extra)
         return force
 
     def _op_spirit_close(self, profile, op, _force, extra):
@@ -1066,11 +1092,13 @@ class Editor:
             cell = cells.get(cell_id) or {}
             if str(cell.get("need")) in target_ids:
                 raise ValidationError("节点 %s 依赖它，需先关闭后者" % cell_id, code="spirit_has_dependents")
+        removed = sum(self._spirit_cell_force(cells.get(key) or {}) for key in target_ids)
         for row in targets:
             board.drop_cell("spirit", chara_id, "charaEnhancementCellId",
                             row.get("charaEnhancementCellId"))
         extra.add("state.userCharaEnhancementCellList")
         self._spirit_apply(profile, chara_row, extra)
+        self._sync_forces(profile, -removed, extra)
 
     # ------------------------------------------------------------ 属性强化
 
@@ -1578,8 +1606,8 @@ class Editor:
             return
         gained = target - revision
         card["revision"] = target
-        self._add_forces(profile, gained * int(limit.get("forcePerRevision") or 500))
-        extra.add("state.userTotalForces")
+        if self._is_current_card(profile, card):
+            self._sync_forces(profile, gained * int(limit.get("forcePerRevision") or 500), extra)
 
     def _op_awake_set(self, profile, op, _force, extra):
         awaken = self.awakening_catalog()
@@ -1592,8 +1620,8 @@ class Editor:
         if value == revision:
             return
         card["revision"] = value
-        self._add_forces(profile, (value - revision) * int(limit.get("forcePerRevision") or 500))
-        extra.add("state.userTotalForces")
+        if self._is_current_card(profile, card):
+            self._sync_forces(profile, (value - revision) * int(limit.get("forcePerRevision") or 500), extra)
 
     def _op_awake_slot(self, profile, op, _force, extra):
         """设置（或清除）觉醒槽位旗标；升星判定用 customized1..6。"""
@@ -1624,9 +1652,8 @@ class Editor:
                 card["customized%d" % target] = False
                 extra.add(key)
                 flipped -= 1
-        if flipped:
-            self._add_forces(profile, flipped * per_slot)
-            extra.add("state.userTotalForces")
+        if flipped and self._is_current_card(profile, card):
+            self._sync_forces(profile, flipped * per_slot, extra)
 
     def doppels_catalog(self):
         return self._data("doppels.json", {"charaDoppel": {}})
@@ -3744,6 +3771,7 @@ class Editor:
         })
         extra.add("state.userCardList")
         extra.add("state.userCharaList")
+        self._sync_forces(profile, self._card_force_sum(stats), extra)
 
     def _rank_pool(self, chara_id):
         """该角色的星级卡池：[{cardId, rank, order}]，按星级从低到高。
@@ -3846,6 +3874,8 @@ class Editor:
             if target is None:
                 raise ValidationError("卡池里有这一档但存档没有对应卡行", code="path_missing")
             if target is not current:
+                delta = self._card_contribution(target) - self._card_contribution(current)
+                self._sync_forces(profile, delta, extra)
                 current["enabled"] = False
                 target["enabled"] = True
             chara_row["userCardId"] = target.get("id")
@@ -3862,6 +3892,15 @@ class Editor:
                  if order_now < item["order"] <= target_order]
         prev = current
         for item in chain:
+            # 降星后再升回原星级，复用历史实例而非重复创建。
+            existing = next((r for r in cards if r.get("cardId") == item["cardId"]), None)
+            if existing is not None:
+                if existing.get("userId") != owner or existing.get("enabled") is not False:
+                    raise ValidationError("目标星级卡归属不明确", code="chara_ambiguous")
+                prev["enabled"] = False
+                existing["enabled"] = True
+                prev = existing
+                continue
             new_master = self.masters.card(item["cardId"])
             stats = growth.card_stats(new_master, 1)
             row = {
@@ -3870,8 +3909,8 @@ class Editor:
                 "displayCardId": item["cardId"],
                 "level": 1,
                 "experience": 0,
-                "magiaLevel": 1,
-                "revision": 0,
+                "magiaLevel": prev.get("magiaLevel", 1),
+                "revision": prev.get("revision", 0),
                 "enabled": True,
                 "hp": stats["hp"],
                 "attack": stats["attack"],
@@ -3886,6 +3925,8 @@ class Editor:
             board.add(row)
             prev["enabled"] = False
             prev = row
+        delta = self._card_contribution(prev) - self._card_contribution(current)
+        self._sync_forces(profile, delta, extra)
         chara_row["userCardId"] = prev.get("id")
         self._repoint_card_references(profile, current.get("id"), prev.get("id"), extra)
         extra.add("state.userCardList")
@@ -3913,16 +3954,20 @@ class Editor:
 
     def _op_card_set(self, profile, op, _force, extra):
         card = self._find_card(profile, op)
+        current = self._is_current_card(profile, card)
+        before = self._card_contribution(card) if current else 0
+        self._set_card_field(profile, op, card, extra)
+        if current:
+            self._sync_forces(profile, self._card_contribution(card) - before, extra)
+
+    def _set_card_field(self, profile, op, card, extra):
         board = self.board("card", profile)
         uid = card.get("id")
         field = op.get("field")
         if field in ("attack", "defense", "hp"):
             # battle.js 对 card.* 只做非负整数与非零校验，不比对等级推算值，
             # 所以允许直接写；要恢复成推算值用 card.restoreStats。
-            # userTotalForces 是增量维护的，白板变了必须同步，否则结算会算出负增量。
-            old_sum = self._card_force_sum(card)
             board.set_field(uid, field, _int(op.get("value"), field, 1, 2 ** 53 - 1))
-            self._sync_forces(profile, self._card_force_sum(card) - old_sum, extra)
             extra.add("state.userCardList[id=%s].%s" % (uid, field))
             return
         if field not in ("level", "experience", "magiaLevel", "revision", "displayCardId", "enabled",
@@ -4072,28 +4117,36 @@ class Editor:
                 changed.append(key)
                 extra.add("state.userCardList[%d].%s" % (index, key))
         # 白板回落，总战力同步扣回同样的差值（保持增量不变式为 0）
-        self._sync_forces(profile, self._card_force_sum(card) - old_sum, extra)
+        if self._is_current_card(profile, card):
+            self._sync_forces(profile, self._card_force_sum(card) - old_sum, extra)
         return {"restored": bool(changed), "fields": changed, "stats": computed}
 
     def _op_card_set_all_levels(self, profile, op, _force, extra):
         level = _int(op.get("level"), "level", 1, 100)
         touched = 0
         skipped = []
+        current = {row["userCardId"] for row in self.board("chara", profile).all_rows()}
+        delta = 0
         for card in profile["state"].get("userCardList") or []:
+            if card.get("id") not in current:
+                continue
             master = self.masters.card(card.get("cardId"))
             if not master:
                 skipped.append(card.get("cardId"))
                 continue
             cap = growth.card_max_level(master["rank"])
             use = min(level, cap)
+            before = self._card_force_sum(card)
             card["level"] = use
             card["experience"] = 0
             card.update(growth.card_stats(master, use))
+            delta += self._card_force_sum(card) - before
             for key in ("level", "experience", "attack", "defense", "hp"):
                 extra.add("state.userCardList[id=%s].%s" % (card.get("id"), key))
             touched += 1
         if not touched:
             raise ValidationError("没有可推算的卡片（缺少成长数据）", code="missing_growth_master")
+        self._sync_forces(profile, delta, extra)
 
     # ---- 角色
 
@@ -5836,6 +5889,48 @@ class Editor:
         return {"key": key, "scope": scope, "group": label, "changed": touched,
                 "challengeRows": challenge_touched}
 
+    def _removal_cost(self, profile, target):
+        """只扣目标角色的当前卡与精神强化，不能用全员白板覆盖总战力。"""
+        charas = self.board("chara", profile)
+        all_cards = self.board("card", profile).cards()
+        cards = {card["id"]: card for card in all_cards}
+        owner = profile["state"]["gameUser"]["userId"]
+        if len(cards) != len(all_cards) or target.get("userId", owner) != owner:
+            raise ValidationError("目标卡归属不明确", code="chara_ambiguous")
+        others = {row["userCardId"] for row in charas.all_rows() if row is not target}
+        for card in cards.values():
+            master = self.masters.card(card.get("cardId")) or {}
+            in_family = str(master.get("charaNo")) == str(target["charaId"])
+            if card["id"] == target["userCardId"] and not in_family:
+                raise ValidationError("目标角色与卡片不符", code="card_owner_mismatch")
+            if in_family and (card.get("userId", owner) != owner or card["id"] in others):
+                raise ValidationError("目标星级卡归属不明确", code="chara_ambiguous")
+        # 只遍历一次全员精神树，避免为每个角色重复扫描大档。
+        spirit = {}
+        for node in charas.all_cells("spirit"):
+            key = str(node.get("charaEnhancementCellId"))
+            cell = self.spirit_catalog()["cells"].get(key) or {}
+            cid = str(node["charaId"])
+            spirit[cid] = spirit.get(cid, 0) + self._spirit_cell_force(cell)
+        known = cost = 0
+        for row in charas.all_rows():
+            card = cards.get(row["userCardId"])
+            if not card:
+                raise ValidationError("找不到当前卡片", code="path_missing")
+            value = self._card_contribution(card) + spirit.get(str(row["charaId"]), 0)
+            known += value
+            if row is target:
+                cost = value
+        total = self.board("forces", profile).total()
+        # 旧版添加角色会漏加白板，后续贴素材的增量却已入账。
+        # 只在缺额恰好等于目标白板时免扣这一部分。
+        base = self._card_force_sum(cards[target["userCardId"]])
+        if known - total == base:
+            cost -= base
+        elif total < known:
+            raise ValidationError("已有战力缺额与目标卡不符", code="chara_force_unverified")
+        return cost
+
     def _op_chara_delete(self, profile, op, _force, extra):
         """删除一名魔法少女。
 
@@ -5866,7 +5961,8 @@ class Editor:
             extra.add("state.userQuestBattleList")
 
         result = self.board("chara", profile).remove(
-            chara_id, protected=self.PROTECTED_CHARA_IDS)
+            chara_id, protected=self.PROTECTED_CHARA_IDS,
+            force_cost=self._removal_cost(profile, chara_row))
         for table in result.get("removed") or []:
             extra.add("state.%s" % table)
         if result.get("peers", {}).get("deck"):

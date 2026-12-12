@@ -67,11 +67,13 @@ class CharaBoard:
         row[field] = value
         return True
 
+    def all_cells(self, kind):
+        return self.store.rows(self.TABLES[kind])
+
     def cells(self, kind, chara_id):
         """某一类附属（spirit / attribute / costume / doppel）的行。"""
-        table = self.TABLES[kind]
         target = str(chara_id)
-        return [r for r in self.store.rows(table) if str(r.get("charaId")) == target]
+        return [r for r in self.all_cells(kind) if str(r.get("charaId")) == target]
 
     def add_cell(self, kind, row):
         """往附属表加一行。"""
@@ -108,7 +110,7 @@ class CharaBoard:
                 out.append(row.get('id'))
         return out
 
-    def remove(self, chara_id, protected=()):
+    def remove(self, chara_id, protected=(), force_cost=None):
         """删除角色及其直接附属。
 
         返回 `{"removed": [...], "peers": {...}}`：`removed` 是本模块清掉的表，
@@ -171,5 +173,10 @@ class CharaBoard:
             if name == "deck":
                 peers[name] = board.drop_card_references(card_ids)
             elif name == "forces":
-                peers[name] = board.recompute()
+                if force_cost is None:
+                    peers[name] = board.recompute()
+                else:
+                    # 仅扣目标角色已计入的贡献，保留其余来源的加成。
+                    board.add(-force_cost)
+                    peers[name] = board.total()
         return {"removed": removed, "peers": peers, "cardIds": card_ids}
