@@ -2240,6 +2240,26 @@ if (panel === 'magia') {
     }
   }
 
+  // One edit for this character only. The editor core expands dependencies
+  // and recomputes the board, skills and force once for the whole request.
+  function remainingSpiritCells(spirit) {
+    return (spirit.nodes || []).filter(function (node) {
+      return !node.opened;
+    }).map(function (node) { return node.cellId; });
+  }
+
+  function bindSpiritOpenAll(d) {
+    var button = $('main').querySelector('[data-spirit-open-all]');
+    if (!button) { return; }
+    button.addEventListener('click', function () {
+      if (S.busy || button.disabled) { return; }
+      var ids = remainingSpiritCells(d.spirit);
+      if (ids.length) {
+        edit([{ op: 'spirit.open', charaId: d.charaId, cellIds: ids }]);
+      }
+    });
+  }
+
   function spiritPanelHtml(d) {
     var spirit = d.spirit || {};
     if (!spirit.treeAvailable) {
@@ -2256,9 +2276,15 @@ if (panel === 'magia') {
       if (!selected) { selected = nodes[0]; }
     }
     var totals = spirit.totals || {};
+    // Match the in-game ability counter: the starting node is not an unlock.
+    var abilities = nodes.filter(function (node) { return node.type !== 'START'; });
+    var unlocked = abilities.filter(function (node) { return node.opened; }).length;
     return '<section class="panel"><h2>精神强化（Spirit）<span class="spacer"></span>'
-      + '<span class="small">组 ' + esc(spirit.groupId) + ' · 已开启 ' + esc(spirit.ownedCount) + ' / '
-      + esc(spirit.cellCount) + ' · 情感技能 ' + esc(spirit.skillCount) + '</span></h2>'
+      + '<span class="small">组 ' + esc(spirit.groupId) + ' · 已开启 ' + esc(unlocked) + ' / '
+      + esc(abilities.length) + ' · 情感技能 ' + esc(spirit.skillCount) + '</span></h2>'
+      + '<div class="row"><button type="button" class="mini" data-spirit-open-all'
+      + (remainingSpiritCells(spirit).length ? '>一键全开' : ' disabled>已全部开启')
+      + '</button></div>'
       + '<div class="spiritWrap">' + spiritTreeSvg(spirit, selected && selected.cellId)
       + spiritSideHtml(selected, spirit) + '</div>'
       + '<div class="kvList"><div class="kv"><span>HP</span><strong>' + fmt(totals.addendHp) + '</strong></div>'
@@ -2627,6 +2653,7 @@ function renderCharaDetail() {
         }
       });
     });
+    bindSpiritOpenAll(d);
     var clearSpirit = $('main').querySelector('[data-spirit-clear]');
     if (clearSpirit) {
       clearSpirit.addEventListener('click', function () {
